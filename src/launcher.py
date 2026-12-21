@@ -40,8 +40,8 @@ from src.custom_profile_store import CustomProfileStore
 from src.control_panel import show_loading_screen, CTkUI
 from src.device_profile_editor import DeviceProfileEditorDialog
 from src.win32_dock import Win32Dock, apply_docked_style, apply_undocked_style
-from src.device_detection import detect_device, resolve_adb, get_device_info, get_display_list
-from ui_constants import resource_path
+from src.device_detection import detect_devices, resolve_adb, get_device_info, get_display_list
+from src.ui_constants import resource_path
 
 logger = logging.getLogger(__name__)
 
@@ -691,7 +691,24 @@ class Launcher:
         show_loading_screen()
 
         adb_bin = resolve_adb("adb")
-        serial = detect_device(adb_bin)
+        serials = detect_devices(adb_bin)
+        serial = None
+
+        for s in serials:
+            if len(get_display_list(adb_bin, s)) >= 2:
+                serial = s
+                break
+            logger.info(f"Skipping {s}: no second display")
+
+        if serials and serial is None:
+            logger.error("No dual-screen device found, exiting")
+            messagebox.showwarning(
+                "No Dual-Screen Device Found",
+                "No connected device has a second display.\n\n"
+                "Connect a dual-screen device and try again.",
+            )
+            self.stop()
+            return
 
         # If no device is found on boot, use wireless
         if not serial:

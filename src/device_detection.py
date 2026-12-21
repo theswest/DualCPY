@@ -89,12 +89,15 @@ def resolve_adb(name):
     logger.warning(f"Binary '{name}' not found (checked: {candidates})")
     return None
 
-def detect_device(adb_bin):
+def detect_devices(adb_bin):
+    """
+    Returns the serials of all authorized devices connected over ADB
+    """
     logger.info("Starting device detection with ADB")
 
     if not adb_bin:
         logger.error("Cannot detect device: ADB binary not found")
-        return None
+        return []
 
     # Start ADB server
     try:
@@ -107,7 +110,7 @@ def detect_device(adb_bin):
         )
     except Exception as e:
         logger.error(f"Failed to start ADB server: {e}")
-        return None
+        return []
 
     # Try to get devices
     try:
@@ -121,9 +124,10 @@ def detect_device(adb_bin):
 
         if result.returncode != 0:
             logger.error(f"'adb devices' failed with code {result.returncode}")
-            return None
+            return []
 
         lines = result.stdout.strip().splitlines()
+        serials = []
 
         for line in lines[1:]:
             parts = line.split()
@@ -136,7 +140,7 @@ def detect_device(adb_bin):
 
             if status == "device":
                 logger.info(f"Device detected: {serial}")
-                return serial
+                serials.append(serial)
 
             if status == "unauthorized":
                 logger.warning(
@@ -144,16 +148,18 @@ def detect_device(adb_bin):
                     f"(check device for authorization prompt)"
                 )
 
-        logger.warning("No authorized devices found")
-        return None
+        if not serials:
+            logger.warning("No authorized devices found")
+
+        return serials
 
     except subprocess.TimeoutExpired:
         logger.error("'adb devices' timed out")
-        return None
+        return []
 
     except Exception as e:
         logger.error(f"Device detection failed: {e}")
-        return None
+        return []
 
 def get_device_info(adb_bin, serial):
     """
