@@ -17,7 +17,11 @@
 
 # build.py
 
+import os
 import PyInstaller.__main__
+
+# PyInstaller needs the folder to exist, and a fresh clone does not have it
+os.makedirs("logs", exist_ok=True)
 
 PyInstaller.__main__.run(
     [

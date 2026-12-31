@@ -12,7 +12,7 @@ It features a layout editor, window docking, screenshots, file transfer, device 
 
 It launches two scrcpy windows (one for each display) and embeds them into a native Windows container - ideal for screensharing, recording, or livestreaming.
 
-**DualCPY is primarily designed for Windows 11. It will work on Windows 10, however bugs may occur!**
+**DualCPY supports Windows 11 and Windows 10 (1809 or newer).**
 
 **For Linux users, please use the Linux port: https://forgejo.skyfar.de/SkyfaR/DualCPY-Linux**
 
@@ -49,7 +49,6 @@ Please report any issues at https://github.com/theswest/DualCPY/issues
 - Prebuilt executables can be found in [Releases](https://github.com/theswest/DualCPY/releases).
 
 ### Option 2: Run from Source
-> Note: Pygame does not yet have a wheel for Python 3.14 - please use a lower version!
 1. Clone the repository:
    - `git clone https://github.com/theswest/DualCPY.git`
    - `cd DualCPY`
@@ -80,8 +79,8 @@ This bundled software is unmodified and used as-is for the convenience of end us
 ## Requirements
 
 ### System
-- OS: Windows 11 (theoretically also Windows 10, 1809+)
-- Python 3.8 or higher when running from source
+- OS: Windows 11, or Windows 10 1809 and newer
+- Python 3.11 or higher when running from source
 - **Device:** a dual-screen Android handheld with USB debugging enabled
 
 ### Python Dependencies
@@ -112,10 +111,13 @@ This bundled software is unmodified and used as-is for the convenience of end us
 The DualCPY control panel appears on the right-hand side of your screen with the following controls:
 - Global Scale: adjust the scale of the scrcpy outputs (requires restart)
 - FPS: select the target framerate
+- Audio: play audio on the PC, on the device, or on both (both needs Android 13 or newer)
+- Audio Buffer: lower it for less audio delay, raise it if the audio crackles
 - Restart: restart the mirroring session
 - Layout Adjustment:
   - Top X / Top Y: position the top screen
   - Bottom X / Bottom Y: position the bottom screen
+  - Type a number in the box to go past the ends of a slider
 - Window Controls:
   - Undock windows: separate into independent, title-barred floating windows (for individual capture, e.g. streaming)
   - Dock windows: bring undocked windows back into one unified window
@@ -204,6 +206,7 @@ logging.basicConfig(
 - Revoke USB debugging authorizations and reconnect:
   - Settings → System → Developer Options → Revoke USB debugging authorizations
 - Check if ADB can see your device: `bin/adb.exe devices`
+- If ADB lists your device as `offline`, unplug it, turn USB debugging off and on again, then plug it back in.
 - Restart the ADB server: `bin/adb.exe kill-server` then `bin/adb.exe start-server`
 
 ### scrcpy won't start
@@ -232,16 +235,17 @@ logging.basicConfig(
 - Use a USB 3 port.
 - Try increasing the configurable screen-launch delay for lower-powered devices.
 
+### Audio crackles or is delayed
+- If the audio crackles, raise Audio Buffer in the control panel, then click Restart.
+- If the audio is delayed, lower it instead.
+
 ### Gamepad not detected
 - You may need to reconnect your controller while DualCPY is running - this is an Android limitation with `--gamepad=uhid`.
 
 ### Missing DLL or import errors
 - Reinstall dependencies: `pip install -r requirements.txt --force-reinstall`
-- Ensure Python 3.8+ is installed.
+- Ensure Python 3.11+ is installed.
 - Install the Visual C++ Redistributables.
-
-### Known Issues
-- Restarting does not work when running from source.
 
 ## Licenses
 

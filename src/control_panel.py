@@ -17,16 +17,13 @@
 
 # src/control_panel.py
 
-import os
-import sys
 import time
-import dxcam
 import ctypes
 import logging
 import win32clipboard
 import tkinter as tk
 import customtkinter as ctk
-from PIL import Image
+from PIL import Image, ImageGrab
 from io import BytesIO
 from ctypes import windll, wintypes
 
@@ -40,12 +37,15 @@ from src.ui_constants import (
     resource_path, load_calsans, make_font, apply_window_icon,
 )
 from src.device_profile_editor import DeviceProfileEditorDialog
+from src.scrcpy_manager import AUDIO_BOTH, AUDIO_BUFFERS, AUDIO_OUTPUTS
 
 logger = logging.getLogger(__name__)
 
 # Slider range constraints
 SCREEN_MIN_POS = -500
-SCREEN_MAX_POS = 1500
+SCREEN_MAX_POS = 2000
+# Positions typed into the box can go past the slider
+TYPED_POS_LIMIT = 20000
 GLOBAL_SCALE_MIN = 0.3
 GLOBAL_SCALE_MAX = 2.5
 
@@ -236,8 +236,8 @@ class CTkUI:
 
         self._build_ui()
 
-        # For screenshots
-        self._dxcam = dxcam.create(output_color="BGRA")
+        # Screen capture for screenshots, created when the first one is taken
+        self._dxcam = None
 
         # Making sure titlebar is dark
         try:
@@ -316,6 +316,7 @@ class CTkUI:
             self._build_slider(attr, label, val,
                                SCREEN_MIN_POS, SCREEN_MAX_POS,
                                color=color, is_float=False,
+                               typed_limit=TYPED_POS_LIMIT,
                                on_change=self._on_layout_change)
 
         # Default layout button
@@ -346,20 +347,10 @@ class CTkUI:
         # FPS selector
         from src.launcher import ALLOWED_FPS_VALUES
         self._fps_var = tk.StringVar(value=f"{self.l.max_fps} FPS")
-        ctk.CTkOptionMenu(
-            btn_grid,
-            variable=self._fps_var,
-            values=[f"{v} FPS" for v in ALLOWED_FPS_VALUES],
-            command=self._on_fps_change,
-            fg_color=PANEL_COLOUR,
-            button_color=BORDER_COLOUR,
-            button_hover_color=ACCENT_COLOUR,
-            text_color=TEXT_COLOUR,
-            dropdown_fg_color=PANEL_COLOUR,
-            dropdown_hover_color=BORDER_COLOUR,
-            dropdown_text_color=TEXT_COLOUR,
-            font=make_font(13),
-            dropdown_font=make_font(13),
+        self._build_option_menu(
+            btn_grid, self._fps_var,
+            [f"{v} FPS" for v in ALLOWED_FPS_VALUES],
+            self._on_fps_change,
         ).grid(row=0, column=0, sticky="ew", padx=(0, 4), pady=4)
 
         # Restart Button
@@ -374,6 +365,22 @@ class CTkUI:
             text_color=TEXT_COLOUR,
             font=make_font(13),
         ).grid(row=0, column=1, sticky="ew", padx=(4, 0), pady=4)
+
+        # Audio output selector
+        self._audio_output_var = tk.StringVar(value=f"Audio: {self.l.audio_output}")
+        self._build_option_menu(
+            btn_grid, self._audio_output_var,
+            [f"Audio: {output}" for output in AUDIO_OUTPUTS],
+            self._on_audio_output_change,
+        ).grid(row=1, column=0, sticky="ew", padx=(0, 4), pady=4)
+
+        # Audio buffer selector
+        self._audio_buffer_var = tk.StringVar(value=f"Audio Buffer: {self.l.audio_buffer} ms")
+        self._build_option_menu(
+            btn_grid, self._audio_buffer_var,
+            [f"Audio Buffer: {size} ms" for size in AUDIO_BUFFERS],
+            self._on_audio_buffer_change,
+        ).grid(row=1, column=1, sticky="ew", padx=(4, 0), pady=4)
 
         # Dock/Undock button
         self._dock_btn_text = tk.StringVar(
@@ -390,7 +397,7 @@ class CTkUI:
             text_color=TEXT_COLOUR,
             font=make_font(13),
         )
-        self._dock_btn.grid(row=1, column=0, sticky="ew", padx=(0, 4), pady=4)
+        self._dock_btn.grid(row=2, column=0, sticky="ew", padx=(0, 4), pady=4)
 
         # Screenshot Button
         ctk.CTkButton(
@@ -403,7 +410,7 @@ class CTkUI:
             border_width=1,
             text_color=TEXT_COLOUR,
             font=make_font(13),
-        ).grid(row=1, column=1, sticky="ew", padx=(4, 0), pady=4)
+        ).grid(row=2, column=1, sticky="ew", padx=(4, 0), pady=4)
 
         # Wireless + Edit Device Profiles row
         bottom_btn_row = ctk.CTkFrame(self._scroll, fg_color="transparent")
@@ -537,9 +544,26 @@ class CTkUI:
             anchor="w",
         ).pack(anchor="w", padx=16, pady=(4, 2))
 
+    def _build_option_menu(self, parent, variable, values, command):
+        return ctk.CTkOptionMenu(
+            parent,
+            variable=variable,
+            values=values,
+            command=command,
+            fg_color=PANEL_COLOUR,
+            button_color=BORDER_COLOUR,
+            button_hover_color=ACCENT_COLOUR,
+            text_color=TEXT_COLOUR,
+            dropdown_fg_color=PANEL_COLOUR,
+            dropdown_hover_color=BORDER_COLOUR,
+            dropdown_text_color=TEXT_COLOUR,
+            font=make_font(13),
+            dropdown_font=make_font(13),
+        )
+
     def _build_slider(
         self, attr, label, initial_val,
-        min_val, max_val, *, color, is_float, on_change
+        min_val, max_val, *, color, is_float, on_change, typed_limit=None
     ):
         """
         Build one labeled slider row (label | slider | entry) that is
@@ -547,6 +571,9 @@ class CTkUI:
 
         The row registers itself in self._slider_refs so preset loads can
         push new values back without re-building widgets.
+
+        typed_limit allows typing values up to +/- that number, beyond the
+        ends of the slider.
         """
         row = ctk.CTkFrame(self._scroll, fg_color="transparent")
         row.pack(fill="x", padx=16, pady=3)
@@ -561,7 +588,8 @@ class CTkUI:
 
         # Variables
         def to_norm(v):
-            return (v - min_val) / (max_val - min_val)
+            # Values outside the slider range leave it at the nearest end
+            return min(1.0, max(0.0, (v - min_val) / (max_val - min_val)))
 
         def from_norm(n):
             return min_val + n * (max_val - min_val)
@@ -575,6 +603,9 @@ class CTkUI:
 
         norm_var  = tk.DoubleVar(value=to_norm(initial_val))
         entry_var = tk.StringVar(value=entry_str)
+
+        typed_min = -typed_limit if typed_limit else min_val
+        typed_max = typed_limit if typed_limit else max_val
 
         # Slider
         def _slider_moved(norm_val):
@@ -615,17 +646,17 @@ class CTkUI:
                 raw = entry_var.get().strip()
                 if is_float:
                     new_val = float(raw)
-                    new_val = max(min_val, min(max_val, new_val))
+                    new_val = max(typed_min, min(typed_max, new_val))
                     real_var.set(round(new_val, 2))
                     entry_var.set(f"{new_val:.2f}")
                 else:
                     new_val = int(float(raw))
-                    new_val = max(min_val, min(max_val, new_val))
+                    new_val = max(typed_min, min(typed_max, new_val))
                     real_var.set(new_val)
                     entry_var.set(str(new_val))
                 norm_var.set(to_norm(new_val))
                 on_change()
-            except ValueError:
+            except (ValueError, OverflowError):
                 self.show_status("Invalid number", "error")
                 # Restore last good value
                 if is_float:
@@ -688,6 +719,17 @@ class CTkUI:
             self.show_status(f"FPS set to {fps} - click Restart to apply", "info")
         except Exception as e:
             logger.error(f"FPS change error: {e}")
+
+    def _on_audio_output_change(self, value):
+        output = value.removeprefix("Audio: ")
+        self.l.set_audio_output(output)
+        note = " (needs Android 13+)" if output == AUDIO_BOTH else ""
+        self.show_status(f"Audio set to {output}{note} - click Restart to apply", "info")
+
+    def _on_audio_buffer_change(self, value):
+        buffer_ms = int(value.removeprefix("Audio Buffer: ").removesuffix(" ms"))
+        self.l.set_audio_buffer(buffer_ms)
+        self.show_status(f"Audio buffer set to {buffer_ms} ms - click Restart to apply", "info")
 
     def _on_restart(self):
         if hasattr(self.l, "restart_app"):
@@ -893,10 +935,9 @@ class CTkUI:
             except Exception:
                 pass
 
-        # Hide the status label once the timer expires
+        # Clear the status text once the timer expires
         def _clear_status():
             self._status_label.configure(text="")
-            self._status_label.pack_forget()
 
         self._status_after_id = self.window.after(
             int(duration * 1000),
@@ -915,6 +956,7 @@ class CTkUI:
                 logger.warning("Cannot force sync - window handles not available")
                 return
 
+            self.l.fit_container_to_layout()
             self.l.dock._last_sync = 0
 
             user32 = windll.user32
@@ -938,7 +980,34 @@ class CTkUI:
         except Exception as e:
             logger.error(f"Force window sync error: {e}", exc_info=True)
 
+    def _capture_region(self, region):
+        """
+        Capture part of the screen as an image.
+
+        dxcam is tried first. It is not supported on every graphics setup and
+        only covers the main monitor, so the capture built into Pillow is the
+        fallback.
+        """
+        try:
+            if self._dxcam is None:
+                import dxcam
+                self._dxcam = dxcam.create(output_color="BGRA")
+
+            frame = self._dxcam.grab(region=region)
+            if frame is not None:
+                return Image.fromarray(frame[:, :, [2, 1, 0]])
+
+            logger.info("dxcam returned no frame, using the fallback capture")
+        except Exception as e:
+            logger.warning(f"dxcam is not available, using the fallback capture: {e}")
+
+        return ImageGrab.grab(bbox=region, all_screens=True)
+
     def take_screenshot(self):
+        if not self.l.docked:
+            self.show_status("Dock the windows to take a screenshot", "warning")
+            return
+
         try:
             user32 = ctypes.windll.user32
             client_rect = wintypes.RECT()
@@ -965,13 +1034,7 @@ class CTkUI:
                 f"{left}, {top}, {right}, {bottom}"
             )
 
-            frame = self._dxcam.grab(region=(left, top, right, bottom))
-
-            if frame is None:
-                logger.error("dxcam returned no frame")
-                return
-
-            img = Image.fromarray(frame[:, :, [2, 1, 0]])
+            img = self._capture_region((left, top, right, bottom))
             output = BytesIO()
             img.convert("RGB").save(output, "BMP")
             data = output.getvalue()[14:]

@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Audio output setting: play audio on the PC, on the device, or on both (both needs Android 13+)
+- Audio buffer setting, to trade audio delay against crackling
+- DualCPY reconnects to the last wireless device on launch
+
+### Changed
+- Removed the Windows 10 warning that appeared on every launch
+- X and Y positions can be typed past the ends of the sliders, and the sliders now go up to 2000
+- The docked window resizes to fit the layout, so screens moved far out are no longer cut off
+- When no device can be used, DualCPY explains why and offers to look again
+- With several devices connected, the first one with two screens is used
+
+### Bugfixes
+- Fixed a crash on launch on PCs where dxcam is not supported
+- Fixed USB devices being missed when ADB needed a moment to get ready
+- A screen that closes because the USB connection dropped during launch is started again
+- A screen that stays black is now started again without the encoder options some devices reject
+- Fixed adb.exe being left running after closing DualCPY
+- Simplified keyboard focus handling so a click no longer waits on a hung scrcpy window
+- Fixed the dark title bar of the docked window on Windows 10
+- Fixed console windows flashing up while connecting wirelessly
+- Fixed status messages only showing once in the control panel
+- Fixed DualCPY not starting when run from source
+- Fixed the Restart button when running from source
+
 ## 1.0.0 - 01-06-2026
 
 > Note: **ThorCPY is now known as DualCPY.**

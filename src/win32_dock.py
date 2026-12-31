@@ -17,7 +17,6 @@
 
 # src/win32_dock.py
 
-import sys
 import time
 import ctypes
 import logging
@@ -55,6 +54,8 @@ WS_OVERLAPPEDWINDOW = 0x00CF0000  # Standard overlapped window (title bar, resiz
 
 # Set focus
 WM_SETFOCUS = 0x0007
+SMTO_ABORTIFHUNG = 0x0002  # Give up if the other window has hung
+FOCUS_MESSAGE_TIMEOUT_MS = 100
 
 # SetWindowPos flags
 SWP_NOZORDER = 0x0004  # Don't change Z order
@@ -66,9 +67,6 @@ SWP_NOCOPYBITS = 0x0100  # Force full redraw
 
 # Timing constants
 MIN_SYNC_INTERVAL = 0.016  # Minimum time between sync operations (60 FPS)
-THREAD_ATTACH_TIMEOUT = 0.5  # Timeout for thread attachment operations (seconds)
-DETACH_RETRY_DELAY = 0.01  # Delay between detach retry attempts (seconds)
-MAX_DETACH_ATTEMPTS = 3  # Maximum number of detach retry attempts
 
 
 # Main Dock Manager Class
@@ -196,7 +194,14 @@ class Win32Dock:
         self._last_bottom_geom = None
 
     def force_focus(self, hwnd):
-        """Forces keyboard focus by linking thread input queues."""
+        """
+        Give keyboard focus to an embedded scrcpy window.
+
+        Windows already shares the input queue between a parent and its child
+        window, so a plain SetFocus is normally enough. The threads are only
+        attached by hand if that fails, because doing it on every click can
+        make Windows 10 lose input or hang.
+        """
         if not hwnd or not user32.IsWindow(hwnd):
             return
 
@@ -205,22 +210,39 @@ class Win32Dock:
 
         attached = False
         try:
-            if target_thread != current_thread:
-                attached = bool(user32.AttachThreadInput(current_thread, target_thread, True))
-
             user32.SetFocus(hwnd)
+
+            if user32.GetFocus() != hwnd and target_thread != current_thread:
+                attached = bool(user32.AttachThreadInput(current_thread, target_thread, True))
+                user32.SetFocus(hwnd)
+
             user32.SetForegroundWindow(hwnd)  # Explicitly bring to front
-            user32.SendMessageW(hwnd, 0x0007, 0, 0)  # WM_SETFOCUS
 
-            # Give scrcpy/SDL a millisecond to register the change
-            time.sleep(0.01)
+            # Tell scrcpy it has focus, without waiting on it if it has hung
+            user32.SendMessageTimeoutW(
+                hwnd, WM_SETFOCUS, 0, 0, SMTO_ABORTIFHUNG, FOCUS_MESSAGE_TIMEOUT_MS, None
+            )
 
-            logger.debug(f"Keyboard focus linked to HWND: {hwnd}")
+            logger.debug(f"Keyboard focus given to HWND: {hwnd}")
         except Exception as e:
             logger.error(f"Focus error: {e}")
         finally:
             if attached:
                 user32.AttachThreadInput(current_thread, target_thread, False)
+
+
+def dock_window(hwnd, container):
+    """
+    Embed a scrcpy window in the container.
+    Windows expects the child style to be set before the parent changes.
+    """
+    apply_docked_style(hwnd)
+    user32.SetParent(hwnd, container)
+    user32.SetWindowPos(
+        hwnd, 0, 0, 0, 0, 0,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE,
+    )
+
 
 # Window Style Transformers
 def apply_docked_style(hwnd):
@@ -315,13 +337,12 @@ def apply_undocked_style(hwnd):
         style = user32.GetWindowLongW(hwnd, GWL_STYLE)
         ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
 
-        # Modify styles and detatch from parent
+        # Detach from the parent first, then restore the normal window style
+        user32.SetParent(hwnd, None)
         style &= ~WS_CHILD
         style |= WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
 
         user32.SetWindowLongW(hwnd, GWL_STYLE, style)
-
-        user32.SetParent(hwnd, None)
 
         # Calculate the required outer window size to keep the original content size
         needed_rect = wintypes.RECT(0, 0, orig_w, orig_h)
@@ -347,116 +368,3 @@ def apply_undocked_style(hwnd):
 
     except Exception as UndockedStylingError:
         logger.error(f"Error applying undocked style to hwnd {hwnd}: {UndockedStylingError}", exc_info=True)
-
-
-# Focus / Input Manager
-def set_foreground_with_attach(hwnd):
-    """
-    Safely set foreground window with thread attachment.
-    """
-    if not hwnd or not user32.IsWindow(hwnd):
-        logger.warning(f"set_foreground_with_attach called with invalid hwnd: {hwnd}")
-        return False
-
-    try:
-        logger.debug(f"Attempting to set foreground window: {hwnd}")
-
-        tid_cur = kernel32.GetCurrentThreadId()
-        tid_target = user32.GetWindowThreadProcessId(hwnd, None)
-
-        logger.debug(f"Current thread: {tid_cur}, Target thread: {tid_target}")
-
-        # Same thread - no attachment needed
-        if tid_cur == tid_target:
-            logger.debug("Same thread - skipping AttachThreadInput")
-            try:
-                result = user32.SetForegroundWindow(hwnd)
-                if result:
-                    logger.info(f"Window {hwnd} brought to foreground (same thread)")
-                return bool(result)
-            except Exception as ForegroundWindowError:
-                logger.error(f"Error setting foreground window (same thread): {ForegroundWindowError}",
-                             exc_info=True)
-                return False
-
-        # Validate target thread
-        if not tid_target:
-            logger.warning("Could not get the target window's thread ID")
-            return False
-
-        # Try without attachment first (safer on Windows 10)
-        try:
-            result = user32.SetForegroundWindow(hwnd)
-            if result:
-                logger.info(f"Window {hwnd} brought to foreground (no attachment needed)")
-                return True
-        except Exception as e:
-            logger.debug(f"SetForegroundWindow without attachment failed: {e}")
-
-        # Windows 10 Check
-        is_win10 = sys.getwindowsversion().build < 22000
-
-        if is_win10:
-            logger.debug("Windows 10 detected - using conservative foreground approach")
-            # On Windows 10, just try once without thread attachment
-            # to avoid stability issues
-            try:
-                user32.BringWindowToTop(hwnd)
-                user32.SetFocus(hwnd)
-                logger.info(f"Window {hwnd} focus attempt (Win10 safe mode)")
-                return True
-            except Exception as e:
-                logger.warning(f"Safe focus failed on Win10: {e}")
-                return False
-
-        # Windows 11+ - can try thread attachment
-        attached = False
-        attach_timeout = time.time() + THREAD_ATTACH_TIMEOUT
-
-        try:
-            attached = bool(user32.AttachThreadInput(tid_cur, tid_target, True))
-            if not attached:
-                logger.warning("Failed to attach thread input")
-                return False
-
-            logger.debug("Thread input queues attached successfully")
-
-            # Quick focus with timeout check
-            if time.time() < attach_timeout:
-                try:
-                    user32.SetForegroundWindow(hwnd)
-                    user32.SetActiveWindow(hwnd)
-                    user32.SetFocus(hwnd)
-                    logger.info(f"Window {hwnd} brought to foreground (with attachment)")
-                    return True
-                except Exception as ForegroundWindowSetError:
-                    logger.error(f"Error setting foreground window: {ForegroundWindowSetError}")
-                    return False
-
-        except Exception as ThreadAttachmentError:
-            logger.warning(f"Error during thread attachment: {ThreadAttachmentError}")
-            return False
-
-        finally:
-            # CRITICAL: Always detach with multiple attempts and timeout
-            if attached:
-                detach_success = False
-                for attempt in range(MAX_DETACH_ATTEMPTS):
-                    try:
-                        # Add small delay before detach to prevent race condition
-                        time.sleep(DETACH_RETRY_DELAY)
-                        detach_result = user32.AttachThreadInput(tid_cur, tid_target, False)
-                        if detach_result:
-                            logger.debug(f"Thread input queues detached (attempt {attempt + 1})")
-                            detach_success = True
-                            break
-                    except Exception as DetachError:
-                        logger.error(f"Detach attempt {attempt + 1} failed: {DetachError}")
-
-                if not detach_success:
-                    logger.critical("FAILED TO DETACH THREAD INPUT - SYSTEM MAY BE UNSTABLE")
-
-    except Exception as ForegroundAttachCriticalError:
-        logger.error(f"Critical error in set_foreground_with_attach: {ForegroundAttachCriticalError}",
-                     exc_info=True)
-        return False
