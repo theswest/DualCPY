@@ -30,7 +30,7 @@ from src.scrcpy_manager import (
 )
 from src.device_profile import BUILTIN_PROFILES
 from src.device_profile_dialog import DeviceProfileDialog
-from src.device_detection import detect_device, get_device_info, get_display_list, resolve_adb
+from src.device_detection import detect_devices, get_device_info, get_display_list, resolve_adb
 from src.ui_constants import (
     BG_COLOUR, PANEL_COLOUR, BORDER_COLOUR, TEXT_COLOUR,
     ACCENT_COLOUR, ACCENT2_COLOUR, DANGER_COLOUR,
@@ -475,10 +475,15 @@ class DeviceProfileEditorDialog:
 
 
         adb_bin = resolve_adb("adb")
-        serial = detect_device(adb_bin)
+        serial = None
+
+        for s in detect_devices(adb_bin):
+            if len(get_display_list(adb_bin, s)) >= 2:
+                serial = s
+                break
 
         if not serial:
-            self._error_var.set("No device connected.")
+            self._error_var.set("No dual-screen device connected.")
             return
 
         info = get_device_info(adb_bin, serial)

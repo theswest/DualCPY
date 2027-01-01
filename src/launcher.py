@@ -31,7 +31,9 @@ from dataclasses import replace as dc_replace
 
 from src.presets import PresetStore
 from src.config import ConfigManager
-from src.scrcpy_manager import ScrcpyManager
+from src.scrcpy_manager import (
+    ScrcpyManager, AUDIO_PC, AUDIO_OUTPUTS, AUDIO_BUFFERS, DEFAULT_AUDIO_BUFFER,
+)
 from src.device_profile import BUILTIN_PROFILES
 from src.win32_darkmode import enable_dark_titlebar
 from src.wireless_dialog import show_wireless_dialog
@@ -39,9 +41,12 @@ from src.device_selector import show_device_selector
 from src.custom_profile_store import CustomProfileStore
 from src.control_panel import show_loading_screen, CTkUI
 from src.device_profile_editor import DeviceProfileEditorDialog
-from src.win32_dock import Win32Dock, apply_docked_style, apply_undocked_style
-from src.device_detection import detect_device, resolve_adb, get_device_info, get_display_list
-from ui_constants import resource_path
+from src.win32_dock import Win32Dock, dock_window, apply_undocked_style
+from src.device_detection import (
+    SINGLE_SCREEN, find_dual_screen_device, resolve_adb,
+    get_device_info, get_display_list, is_device_ready, reconnect_wireless_device, stop_bundled_adb,
+)
+from src.ui_constants import resource_path
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +60,20 @@ WS_VISIBLE = 0x10000000
 WS_CLIPCHILDREN = 0x02000000
 WS_CLIPSIBLINGS = 0x04000000
 WS_EX_CONTROLPARENT = 0x00010000
+
+# Style of the container window
+CONTAINER_STYLE = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
+
+# Sent when the user finishes dragging a window / the screen resolution changes
+WM_EXITSIZEMOVE = 0x0232
+WM_DISPLAYCHANGE = 0x007E
+
+MONITOR_DEFAULTTONEAREST = 2
+
+# SetWindowPos flags
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
 
 WM_MOUSEACTIVATE = 0x0021
 MA_ACTIVATE = 1
@@ -77,12 +96,52 @@ DEFAULT_MAX_FPS = 60
 DEFAULT_CONTAINER_X = 100
 DEFAULT_CONTAINER_Y = 100
 
+# Smallest container width/height, so it can never disappear
+MIN_CONTAINER_SIZE = 200
+
 # Timing constants
 SCRCPY_POLL_INTERVAL = 0.1
-DOCKING_MONITOR_TIME_DELAY = 0.5
+DOCKING_MONITOR_TIME_DELAY = 0.1
+CONNECTION_CHECK_INTERVAL = 1.0
+READY_CHECKS_NEEDED = 4
+
+# Stop reconnecting after this many connections in a row that ended within
+# STABLE_CONNECTION_TIME seconds
+MAX_QUICK_FAILURES = 5
+STABLE_CONNECTION_TIME = 15
 
 # Math constants
 HALF = 0.5
+
+# What to tell the user when no device could be used, most helpful first
+DEVICE_PROBLEMS = {
+    "unauthorized": (
+        "Your device is connected but has not allowed USB debugging yet.\n"
+        "Unlock it and accept the \"Allow USB debugging\" prompt, then look again."
+    ),
+    "offline": (
+        "Your device is connected but not responding (ADB says it is offline).\n"
+        "Unplug it, turn USB debugging off and on again, plug it back in, then look again."
+    ),
+    SINGLE_SCREEN: (
+        "The connected device only has one active screen.\n"
+        "If you use a screen add-on that takes up the USB port, connect wirelessly instead."
+    ),
+}
+NO_DEVICE_MESSAGE = (
+    "No USB device detected.\n"
+    "Check that USB debugging is on and that the cable can carry data, not just charge."
+)
+
+
+class MONITORINFO(ctypes.Structure):
+    """Win32 struct filled in by GetMonitorInfoW"""
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
 
 
 class Launcher:
@@ -122,6 +181,15 @@ class Launcher:
             cfg_fps = DEFAULT_MAX_FPS
         self.max_fps = cfg_fps if cfg_fps in ALLOWED_FPS_VALUES else DEFAULT_MAX_FPS
 
+        # Load audio settings from config
+        self.audio_output = self.config.get("audio_output", AUDIO_PC)
+        if self.audio_output not in AUDIO_OUTPUTS:
+            self.audio_output = AUDIO_PC
+
+        self.audio_buffer = self.config.get("audio_buffer", DEFAULT_AUDIO_BUFFER)
+        if self.audio_buffer not in AUDIO_BUFFERS:
+            self.audio_buffer = DEFAULT_AUDIO_BUFFER
+
         # Layout attributes
         self.scrcpy = None
         self.tx = None
@@ -140,6 +208,8 @@ class Launcher:
         self.running = False
         self.docked = True
         self.hwnd_container = None
+        self._container_size = None
+        self.fit_scale = 1.0  # Below 1 when the layout is shrunk to fit the monitor
         self._wndproc = None
         self.dock_lock = threading.Lock()
 
@@ -223,6 +293,9 @@ class Launcher:
         """
         Saves current state and scale to config file
         """
+        if self.global_scale is None:
+            return  # No device was started, so there is no layout to save
+
         try:
             cfg = self.config.load()
             cfg["tx"] = self.tx
@@ -276,10 +349,21 @@ class Launcher:
             self.LRESULT, wintypes.HWND, wintypes.UINT, self.WPARAM, self.LPARAM
         )
 
+        def focus_screen_at(x, y):
+            tx, ty, bx, by, w1, h1, w2, h2 = self.get_view_layout()
+            if tx <= x <= tx + w1 and ty <= y <= ty + h1:
+                self.dock.force_focus(self.dock.hwnd_top)
+            elif bx <= x <= bx + w2 and by <= y <= by + h2:
+                self.dock.force_focus(self.dock.hwnd_bottom)
+
         def py_wndproc(hwnd, msg, wp, lp):
             if msg in (WM_CLOSE, WM_DESTROY):
                 self.stop()
                 return 0
+
+            # Fit again after moving to another monitor or a resolution change
+            if msg in (WM_EXITSIZEMOVE, WM_DISPLAYCHANGE):
+                self.fit_container_to_monitor()
 
             # Handle activation when the mouse enters/clicks the container
             if msg == WM_MOUSEACTIVATE:
@@ -289,12 +373,7 @@ class Launcher:
                 self.user32.ScreenToClient(hwnd, ctypes.byref(pt))
 
                 # Check if mouse is over top or bottom screen and force focus
-                if (self.tx <= pt.x <= self.tx + self.scrcpy.f_w1 and
-                        self.ty <= pt.y <= self.ty + self.scrcpy.f_h1):
-                    self.dock.force_focus(self.dock.hwnd_top)
-                elif (self.bx <= pt.x <= self.bx + self.scrcpy.f_w2 and
-                      self.by <= pt.y <= self.by + self.scrcpy.f_h2):
-                    self.dock.force_focus(self.dock.hwnd_bottom)
+                focus_screen_at(pt.x, pt.y)
                 return MA_ACTIVATE
 
             # This is the ONLY place focus should be handled
@@ -303,13 +382,7 @@ class Launcher:
                     mx = lp & 0xFFFF
                     my = (lp >> 16) & 0xFFFF
 
-                    if (self.tx <= mx <= self.tx + self.scrcpy.f_w1 and
-                            self.ty <= my <= self.ty + self.scrcpy.f_h1):
-                        self.dock.force_focus(self.dock.hwnd_top)
-
-                    elif (self.bx <= mx <= self.bx + self.scrcpy.f_w2 and
-                          self.by <= my <= self.by + self.scrcpy.f_h2):
-                        self.dock.force_focus(self.dock.hwnd_bottom)
+                    focus_screen_at(mx, my)
 
             return self.user32.DefWindowProcW(hwnd, msg, wp, lp)
 
@@ -344,6 +417,10 @@ class Launcher:
         self.user32.UpdateWindow.argtypes = [wintypes.HWND]
         self.user32.UpdateWindow.restype = wintypes.BOOL
 
+        self.user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        self.user32.MonitorFromWindow.restype = wintypes.HMONITOR
+        self.user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+
     def cycle_max_fps(self):
         """
         Cycle through the allowed FPS presets (30 -> 60 -> 120 -> 30)
@@ -370,13 +447,35 @@ class Launcher:
         except Exception as e:
             logger.warning(f"Failed to persist max_fps: {e}")
         # Update the live ScrcpyManager so a restart picks it up
-        if hasattr(self, "scrcpy"):
+        if self.scrcpy:
             self.scrcpy.max_fps = fps
+
+    def set_audio_output(self, output):
+        """Choose where audio plays and persist; restart required to take effect"""
+        logger.info(f"Audio output changed: {self.audio_output} -> {output}")
+        self.audio_output = output
+        self.config.set("audio_output", output)
+
+    def set_audio_buffer(self, buffer_ms):
+        """Set the audio buffer size and persist; restart required to take effect"""
+        logger.info(f"Audio buffer changed: {self.audio_buffer} -> {buffer_ms} ms")
+        self.audio_buffer = buffer_ms
+        self.config.set("audio_buffer", buffer_ms)
+
+    def _create_scrcpy_manager(self, profile):
+        """Make a ScrcpyManager for the profile with the current settings"""
+        return ScrcpyManager(
+            profile=profile,
+            scale=self.launch_scale,
+            max_fps=self.max_fps,
+            audio_output=self.audio_output,
+            audio_buffer=self.audio_buffer,
+        )
 
     def restart_app(self):
         """
-        Restart the entire application. Spawns a fresh main.py (or
-        the bundled exe under PyInstaller) and exits this process.
+        Restart the entire application. Stops this one, then spawns a fresh
+        main.py (or the bundled exe under PyInstaller).
         Used by the control panel after global-scale or FPS changes.
         """
         try:
@@ -397,14 +496,17 @@ class Launcher:
             ):
                 child_env.pop(key, None)
 
+            # Stop first, otherwise our cleanup would close the scrcpy
+            # windows that the new instance has just opened
+            self._shut_down(restarting=True)
+
             logger.info(f"Restarting application: {' '.join(cmd)}")
             subprocess.Popen(cmd, cwd=project_root, env=child_env)
 
         except Exception as e:
             logger.error(f"Failed to spawn restart process: {e}", exc_info=True)
-            return
 
-        self.stop()
+        os._exit(0)
 
     def _create_container_window(self):
         """
@@ -504,17 +606,6 @@ class Launcher:
 
             self.user32.RegisterClassExW(ctypes.byref(wc))
 
-            # Calculate container size to fit both stacked windows
-            client_w = max(self.scrcpy.f_w1, self.scrcpy.f_w2 + abs(self.bx))
-            client_h = self.scrcpy.f_h1 + self.scrcpy.f_h2
-
-            # Adjustments for window decorations
-            rect = wintypes.RECT(0, 0, int(client_w), int(client_h))
-            style = WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
-            self.user32.AdjustWindowRectEx(
-                ctypes.byref(rect), style, False, WS_EX_CONTROLPARENT
-            )
-
             # Build window title with device name if available
             device_label = getattr(self, "device_model", None) or "Unknown Device"
             window_title = f"DualCPY | {device_label}"
@@ -524,11 +615,11 @@ class Launcher:
                 WS_EX_CONTROLPARENT,
                 "DualCPYBridge",
                 window_title,
-                style,
+                CONTAINER_STYLE,
                 DEFAULT_CONTAINER_X,
                 DEFAULT_CONTAINER_Y,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
+                MIN_CONTAINER_SIZE,
+                MIN_CONTAINER_SIZE,
                 None,
                 0,
                 ctypes.c_void_p(hinst),
@@ -538,10 +629,11 @@ class Launcher:
             if hwnd:
                 self.hwnd_container = hwnd
                 self.dock.hwnd_container = hwnd
-                self.user32.ShowWindow(hwnd, SW_SHOW)
+                self.fit_container_to_monitor()
 
-                # Enable the dark titlebar
+                # Windows 10 only draws the dark titlebar if it is set before showing
                 enable_dark_titlebar(hwnd)
+                self.user32.ShowWindow(hwnd, SW_SHOW)
 
             # Run the message loop for the container window
             msg = wintypes.MSG()
@@ -557,6 +649,123 @@ class Launcher:
     def _window_titles(self):
         return self.scrcpy._window_titles()
 
+    @staticmethod
+    def _use_live_displays(profile, display_list):
+        """Return the profile with the display IDs and sizes the device reports now"""
+        top, bottom = display_list[:2]
+        if profile.flipped_screens:
+            top, bottom = bottom, top
+
+        return dc_replace(
+            profile,
+            top_display_id=str(top["id"]),
+            bottom_display_id=str(bottom["id"]),
+            top_screen_width=int(top["width"]),
+            top_screen_height=int(top["height"]),
+            bottom_screen_width=int(bottom["width"]),
+            bottom_screen_height=int(bottom["height"]),
+        )
+
+    def _connection_monitor(self):
+        """
+        Background thread that brings both screens back after the connection
+        was lost, for example because the device restarted.
+        """
+        quick_failures = 0
+        reconnected = True
+        connected_since = time.monotonic()
+
+        while self.running:
+            time.sleep(CONNECTION_CHECK_INTERVAL)
+            if reconnected and not self.scrcpy.has_lost_connection():
+                continue
+
+            # Give up if the screens keep closing right after they opened
+            if time.monotonic() - connected_since < STABLE_CONNECTION_TIME:
+                quick_failures += 1
+            else:
+                quick_failures = 0
+
+            if quick_failures >= MAX_QUICK_FAILURES:
+                logger.error("The screens keep closing, no longer reconnecting")
+                self._show_status("Could not reconnect - click Restart to try again", "error")
+                return
+
+            reconnected = self._reconnect()
+            connected_since = time.monotonic()
+
+    def _reconnect(self):
+        """
+        Wait for the device to come back, then start both screens again.
+        Returns False if they could not be started.
+        """
+        logger.warning("Connection to the device was lost, waiting for it to come back")
+        self._show_status("Device disconnected - waiting for it to come back", "warning")
+
+        self.scrcpy.close_windows()
+        with self.dock_lock:
+            self.dock.hwnd_top = None
+            self.dock.hwnd_bottom = None
+
+        display_list = self._wait_for_displays()
+        if not self.running:
+            return True
+
+        logger.info("The device is back, starting both screens again")
+        self._show_status("Device found - reconnecting", "info")
+        self.scrcpy.profile = self._use_live_displays(self.scrcpy.profile, display_list)
+
+        try:
+            self.scrcpy.start_scrcpy()
+            self._show_status("Reconnected", "success", duration=3)
+            self._warn_about_black_screens()
+        except Exception as e:
+            logger.error(f"Could not start the screens again: {e}")
+            return False
+
+        return True
+
+    def _wait_for_displays(self):
+        """
+        Wait until the device has started up and return its displays.
+        The connection often drops once more right after a restart, so the
+        device has to stay ready for a few checks in a row.
+        """
+        adb_bin = self.scrcpy.adb_bin
+        ready_checks = 0
+
+        while self.running:
+            serial = self.scrcpy.serial  # Changes if the user connects wirelessly
+            if is_device_ready(adb_bin, serial):
+                display_list = get_display_list(adb_bin, serial)
+                ready_checks = ready_checks + 1 if len(display_list) >= 2 else 0
+                if ready_checks >= READY_CHECKS_NEEDED:
+                    return display_list
+            else:
+                ready_checks = 0
+                if self.scrcpy.connection_mode == "wireless":
+                    reconnect_wireless_device(adb_bin, serial)
+
+            time.sleep(CONNECTION_CHECK_INTERVAL)
+
+        return []
+
+    def _show_status(self, message, status_type, duration=3600):
+        """Show a status in the control panel from a background thread"""
+        try:
+            self.ui.window.after(0, lambda: self.ui.show_status(message, status_type, duration))
+        except Exception as e:
+            logger.warning(f"Could not show status '{message}': {e}")
+
+    def _warn_about_black_screens(self):
+        """Tell the user if a screen opened but is not sending a picture"""
+        if self.scrcpy.black_screens:
+            screens = " and ".join(self.scrcpy.black_screens)
+            self._show_status(
+                f"No picture from the {screens} screen - wake the device, then click Restart",
+                "warning", duration=15,
+            )
+
     def _docking_monitor(self):
         """
         Background thread to continuously montor and dock windows.
@@ -564,24 +773,30 @@ class Launcher:
         """
         while self.running:
             with self.dock_lock:
-                if self.hwnd_container and self.docked:
-                    # Find scrcpy windows by their titles
+                if self.hwnd_container:
                     top_title, bottom_title = self._window_titles
-                    topScr = self.user32.FindWindowW(None, top_title)
-                    bottomScr = self.user32.FindWindowW(None, bottom_title)
-
-                    # Dock top screen if found and not already docked
-                    if topScr and self.user32.GetParent(topScr) != self.hwnd_container:
-                        self.user32.SetParent(topScr, self.hwnd_container)
-                        apply_docked_style(topScr)
-                        self.dock.hwnd_top = topScr
-
-                    # Dock bottom screen if found and not already docked
-                    if bottomScr and self.user32.GetParent(bottomScr) != self.hwnd_container:
-                        self.user32.SetParent(bottomScr, self.hwnd_container)
-                        apply_docked_style(bottomScr)
-                        self.dock.hwnd_bottom = bottomScr
+                    self.dock.hwnd_top = self._pick_up_window(top_title, self.dock.hwnd_top)
+                    self.dock.hwnd_bottom = self._pick_up_window(bottom_title, self.dock.hwnd_bottom)
             time.sleep(DOCKING_MONITOR_TIME_DELAY)
+
+    def _pick_up_window(self, title, current_hwnd):
+        """
+        Look for a new scrcpy window with this title and dock it if needed.
+        Returns the window to use. Docked windows are not found by title.
+        """
+        hwnd = self.user32.FindWindowW(None, title)
+        if not hwnd or (hwnd == current_hwnd and not self.docked):
+            return current_hwnd
+
+        # scrcpy moves and resizes its window just before showing it, which
+        # would undo our layout if the window was docked earlier than that
+        if not self.user32.IsWindowVisible(hwnd):
+            return current_hwnd
+
+        if self.docked:
+            dock_window(hwnd, self.hwnd_container)
+        self.dock.invalidate_geom_cache()
+        return hwnd
 
     def toggle_dock(self):
         """
@@ -608,6 +823,7 @@ class Launcher:
             else:
                 # Dock windows in a container
                 logger.info("Docking windows")
+                self.fit_container_to_monitor()  # The layout may have changed while undocked
                 self.user32.ShowWindow(self.hwnd_container, SW_SHOW)
 
                 top_title, bottom_title = self._window_titles
@@ -624,10 +840,8 @@ class Launcher:
                 self.dock.hwnd_top = topScr
                 self.dock.hwnd_bottom = bottomScr
 
-                self.user32.SetParent(self.dock.hwnd_top, self.hwnd_container)
-                self.user32.SetParent(self.dock.hwnd_bottom, self.hwnd_container)
-                apply_docked_style(self.dock.hwnd_top)
-                apply_docked_style(self.dock.hwnd_bottom)
+                dock_window(self.dock.hwnd_top, self.hwnd_container)
+                dock_window(self.dock.hwnd_bottom, self.hwnd_container)
                 self.dock.invalidate_geom_cache()
                 self.docked = True
 
@@ -685,45 +899,79 @@ class Launcher:
 
         self.stop()
 
+    def _remember_wireless_device(self):
+        """
+        Save the wireless address in use, or clear it. Closing the ADB server
+        drops the connection, so the next launch needs it to reconnect.
+        """
+        if not self.scrcpy or not self.scrcpy.serial:
+            return
+
+        serial = self.scrcpy.serial
+        is_wireless = self.scrcpy.connection_mode == "wireless"
+
+        try:
+            self.config.set("last_wireless_device", serial if is_wireless else None)
+        except Exception as e:
+            logger.warning(f"Could not save the wireless device: {e}")
+
+    def _find_device(self, adb_bin):
+        """
+        Find a dual-screen device, asking the user what to do while there is none.
+        Returns its serial, or None if the user chose to exit.
+        """
+        last_wireless = self.config.get("last_wireless_device")
+        if last_wireless and adb_bin:
+            reconnect_wireless_device(adb_bin, last_wireless)
+
+        while True:
+            serial, states = find_dual_screen_device(adb_bin)
+            if serial:
+                return serial
+
+            problem = next(
+                (text for state, text in DEVICE_PROBLEMS.items() if state in states.values()),
+                NO_DEVICE_MESSAGE,
+            )
+            choice = messagebox.askyesnocancel(
+                "No Device Found",
+                f"{problem}\n\n"
+                "Yes - connect wirelessly\n"
+                "No - look for the device again\n"
+                "Cancel - exit DualCPY",
+            )
+
+            if choice is None:
+                return None
+            if choice:
+                serial = self._connect_wirelessly()
+                if serial:
+                    return serial
+
+    def _connect_wirelessly(self):
+        """Open the wireless dialog. Returns the new serial, or None if not connected."""
+        # The dialog needs a ScrcpyManager, any profile will do at this point
+        self.scrcpy = self._create_scrcpy_manager(BUILTIN_PROFILES["ayn_thor"])
+
+        if show_wireless_dialog(self._tk_root, self.scrcpy, config=self.config) != 'connected':
+            logger.info("No wireless connection established")
+            return None
+
+        logger.info(f"Connected wirelessly to {self.scrcpy.serial}")
+        return self.scrcpy.serial
+
     def launch(self):
         self.running = True
         self._wndproc = self._create_wnd_proc()
         show_loading_screen()
 
         adb_bin = resolve_adb("adb")
-        serial = detect_device(adb_bin)
+        serial = self._find_device(adb_bin)
 
-        # If no device is found on boot, use wireless
         if not serial:
-            logger.info("No USB device found on boot, offering wireless connection")
-
-            response = messagebox.askyesno(
-                "No Device Found",
-                "No USB device detected.\n\n"
-                "Would you like to connect wirelessly?\n\n"
-                "Click Yes to open the wireless connection dialog,\n"
-                "or No to exit."
-            )
-
-            if response:
-                # The dialog requires ScrcpyManager to function.
-                # We give it a temporary default profile just to work properly
-                default_boot_profile = BUILTIN_PROFILES.get("ayn_thor") or list(BUILTIN_PROFILES.values())[0]
-                self.scrcpy = ScrcpyManager(profile=default_boot_profile, scale=self.launch_scale, max_fps=self.max_fps)
-
-                result = show_wireless_dialog(self._tk_root, self.scrcpy, config=self.config)
-
-                if result == 'connected':
-                    serial = self.scrcpy.serial
-                    logger.info(f"Connected wirelessly to {serial}")
-                else:
-                    logger.info("No wireless connection established")
-                    self.stop()
-                    return
-            else:
-                logger.info("User chose to exit")
-                self.stop()
-                return
+            logger.info("No device selected, exiting")
+            self.stop()
+            return
 
         if self._tk_root is None:
             _hidden = _ctk.CTk()
@@ -765,20 +1013,8 @@ class Launcher:
             # Apply live display specs (same logic as device_selector)
             display_list = get_display_list(adb_bin, serial)
 
-            if display_list and len(display_list) >= 2:
-                flipped = chosen_profile.flipped_screens
-                top_display    = display_list[1] if flipped else display_list[0]
-                bottom_display = display_list[0] if flipped else display_list[1]
-
-                chosen_profile = dc_replace(
-                    chosen_profile,
-                    top_display_id=str(top_display["id"]),
-                    bottom_display_id=str(bottom_display["id"]),
-                    top_screen_width=int(top_display["width"]),
-                    top_screen_height=int(top_display["height"]),
-                    bottom_screen_width=int(bottom_display["width"]),
-                    bottom_screen_height=int(bottom_display["height"]),
-                )
+            if len(display_list) >= 2:
+                chosen_profile = self._use_live_displays(chosen_profile, display_list)
 
             logger.info(f"Using remembered profile: '{chosen_profile.name}'")
         else:
@@ -835,8 +1071,8 @@ class Launcher:
         self._save_device_profile(serial, _profile_key)
 
         # Re-instantiate ScrcpyManager with the actual proper profile
-        self.scrcpy = ScrcpyManager(profile=chosen_profile, scale=self.launch_scale, max_fps=self.max_fps)
-        self.scrcpy.serial = serial
+        self.scrcpy = self._create_scrcpy_manager(chosen_profile)
+        self.scrcpy.use_device(serial)
 
         # Compute layout now that profile dimensions are known
         self.global_scale = self.scrcpy.scale
@@ -897,40 +1133,77 @@ class Launcher:
         self.ui = CTkUI(self)
         self._tk_root = self.ui.window
 
+        self._warn_about_black_screens()
+        threading.Thread(target=self._connection_monitor, daemon=True).start()
+
         self.ui.run()
 
-    def _resize_container_window(self):
+    def _get_container_size(self):
+        """Return the (width, height) needed to fit both screens at their positions"""
+        width = max(self.tx + self.scrcpy.f_w1, self.bx + self.scrcpy.f_w2)
+        height = max(self.ty + self.scrcpy.f_h1, self.by + self.scrcpy.f_h2)
+        return max(width, MIN_CONTAINER_SIZE), max(height, MIN_CONTAINER_SIZE)
+
+    def get_view_layout(self):
         """
-        Resize the existing container window to fit the current scrcpy dimensions.
+        Return the layout as it is drawn: (tx, ty, bx, by, w1, h1, w2, h2).
+        This is the layout from the control panel, scaled to fit the monitor.
         """
-        if not self.hwnd_container:
-            logger.warning("_resize_container_window: no container hwnd yet")
+        layout = (
+            self.tx, self.ty, self.bx, self.by,
+            self.scrcpy.f_w1, self.scrcpy.f_h1, self.scrcpy.f_w2, self.scrcpy.f_h2,
+        )
+        return tuple(int(value * self.fit_scale) for value in layout)
+
+    def _get_work_area(self):
+        """Return the usable area (without the taskbar) of the monitor the container is on"""
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(info)
+        monitor = self.user32.MonitorFromWindow(self.hwnd_container, MONITOR_DEFAULTTONEAREST)
+        self.user32.GetMonitorInfoW(monitor, ctypes.byref(info))
+        return info.rcWork
+
+    def fit_container_to_monitor(self):
+        """
+        Size the container for the current layout. If that is too big for the
+        monitor it is on, everything is scaled down until it fits.
+        """
+        hwnd = self.hwnd_container
+        if not hwnd or self.user32.IsIconic(hwnd) or self.user32.IsZoomed(hwnd):
             return
 
-        client_w = max(self.scrcpy.f_w1, self.scrcpy.f_w2 + abs(self.bx))
-        client_h = self.scrcpy.f_h1 + self.scrcpy.f_h2
-
-        style = WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
-        rect  = wintypes.RECT(0, 0, int(client_w), int(client_h))
+        # Space taken by the title bar and borders
+        frame = wintypes.RECT(0, 0, 0, 0)
         self.user32.AdjustWindowRectEx(
-            ctypes.byref(rect), style, False, WS_EX_CONTROLPARENT
+            ctypes.byref(frame), CONTAINER_STYLE, False, WS_EX_CONTROLPARENT
+        )
+        frame_w = frame.right - frame.left
+        frame_h = frame.bottom - frame.top
+
+        area = self._get_work_area()
+        width, height = self._get_container_size()
+        self.fit_scale = min(
+            1.0,
+            (area.right - area.left - frame_w) / width,
+            (area.bottom - area.top - frame_h) / height,
         )
 
-        new_w = rect.right - rect.left
-        new_h = rect.bottom - rect.top
+        new_size = (int(width * self.fit_scale) + frame_w, int(height * self.fit_scale) + frame_h)
+        if new_size == self._container_size:
+            return
+        self._container_size = new_size
+        new_w, new_h = new_size
 
-        SWP_NOMOVE = 0x0002
-        SWP_NOZORDER = 0x0004
-        SWP_NOACTIVATE = 0x0010
-        SWP_FRAMECHANGED = 0x0020
+        # Keep the whole window on the monitor
+        rect = wintypes.RECT()
+        self.user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        x = max(area.left, min(rect.left, area.right - new_w))
+        y = max(area.top, min(rect.top, area.bottom - new_h))
 
         self.user32.SetWindowPos(
-            self.hwnd_container, 0,
-            0, 0, new_w, new_h,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            hwnd, 0, x, y, new_w, new_h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
         )
-
-        logger.info(f"Container resized to {new_w}x{new_h} (client {int(client_w)}x{int(client_h)})")
+        logger.info(f"Container resized to {new_w}x{new_h} (fit scale {self.fit_scale:.2f})")
 
     def switch_profile(self, profile):
         """
@@ -958,12 +1231,8 @@ class Launcher:
         # make a new ScrcpyManager with the new profile's default scale
         self.launch_scale = profile.default_ui_scale
         self.global_scale = profile.default_ui_scale
-        self.scrcpy = ScrcpyManager(
-            profile=profile,
-            scale=self.launch_scale,
-            max_fps=self.max_fps,
-        )
-        self.scrcpy.serial = serial
+        self.scrcpy = self._create_scrcpy_manager(profile)
+        self.scrcpy.use_device(serial)
 
         # setup default centred layout
         w1, h1 = self.scrcpy.f_w1, self.scrcpy.f_h1
@@ -1000,7 +1269,7 @@ class Launcher:
             return
 
         self.save_layout()
-        self._resize_container_window()
+        self.fit_container_to_monitor()
 
         # Sync UI
         if hasattr(self, "ui") and self.ui:
@@ -1014,18 +1283,25 @@ class Launcher:
             self.ui.window.after(0, _sync)
 
     def stop(self):
+        """Shuts down the application and exits"""
+        if self.running:
+            self._shut_down()
+            os._exit(0)
+
+    def _shut_down(self, restarting=False):
         """
-        Shuts down the application
+        Closes everything DualCPY has open
         1) Saves current layout config
         2) Stops all scrcpy processes
-        3) Closes the CTK control panel (stops mainloop)
-        4) Closes the container window
-        5) Force-exits
+        3) Closes the bundled ADB server, unless a new instance is about to use it
+        4) Closes the CTK control panel (stops mainloop)
+        5) Closes the container window
         """
-        if not self.running:
-            return
         self.running = False
+        if self.scrcpy:
+            self.scrcpy.closing = True
         self.save_layout()
+        self._remember_wireless_device()
 
         # Taskkill the scrcpy processes
         subprocess.run(
@@ -1033,6 +1309,12 @@ class Launcher:
             capture_output=True,
             creationflags=CREATE_NO_WINDOW,
         )
+
+        if not restarting:
+            try:
+                stop_bundled_adb(resolve_adb("adb"))
+            except Exception as e:
+                logger.warning(f"Could not close the ADB server: {e}")
 
         # Stop the CTK main loop
         try:
@@ -1043,4 +1325,3 @@ class Launcher:
 
         if self.hwnd_container:
             self.user32.PostMessageW(self.hwnd_container, WM_CLOSE, 0, 0)
-        os._exit(0)

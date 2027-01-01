@@ -20,7 +20,6 @@
 import os
 import re
 import time
-import ctypes
 import logging
 import subprocess
 from src.device_detection import resolve_adb
@@ -56,6 +55,30 @@ DEFAULT_MAX_FPS = "60"
 DEFAULT_RENDER_DRIVER = "direct3d"
 DEFAULT_VIDEO_CODEC = "h264"
 
+# Where the device audio is played
+AUDIO_PC = "PC"
+AUDIO_DEVICE = "Device"
+AUDIO_BOTH = "Both"  # Needs Android 13+
+AUDIO_OUTPUTS = (AUDIO_PC, AUDIO_DEVICE, AUDIO_BOTH)
+
+# Audio buffer sizes in ms. Lower means less delay, higher means fewer crackles.
+AUDIO_BUFFERS = (25, 50, 100, 200)
+DEFAULT_AUDIO_BUFFER = 50  # Same as the scrcpy default
+
+# scrcpy windows open off-screen, so they are not seen before they are put in place
+OFF_SCREEN_X = -20000
+
+# Waiting for the first video frame
+WINDOW_TIMEOUT = 15.0
+FIRST_FRAME_TIMEOUT = 6.0
+DEVICE_RETURN_TIMEOUT = 15  # Time for a device that dropped off USB to come back
+LOG_POLL_INTERVAL = 0.25
+WINDOW_CREATED_LOG = "Renderer:"  # Logged by scrcpy when it creates its window
+FIRST_FRAME_LOG = "Texture:"  # Logged by scrcpy when it draws the first frame
+
+# Options left out when a screen stays black with the normal ones
+RISKY_VIDEO_ARGS = ("--video-codec-options", "--no-power-on")
+
 # Video bitrate calculation constants
 BITRATE_CALC_SCALE_FACTOR = 2.0
 TOP_BITRATE_MINIMUM = 12
@@ -84,19 +107,26 @@ class ScrcpyManager:
     """
 
     def __init__(self, profile, scale=None, scrcpy_bin=None,
-                 adb_bin=None, enable_audio_top=True, max_fps=int(DEFAULT_MAX_FPS)):
+                 adb_bin=None, enable_audio_top=True, max_fps=int(DEFAULT_MAX_FPS),
+                 audio_output=AUDIO_PC, audio_buffer=DEFAULT_AUDIO_BUFFER):
         """
         Initialize the scrcpy manager.
         """
         self.scale = scale if scale is not None else profile.default_ui_scale
         self.profile = profile
         self.processes = []
+        self.closing = False  # Set when DualCPY exits, so that no new windows open
         self.serial = None
         self.enable_audio_top = enable_audio_top
         self.connection_mode = None
         # Configurable per-instance FPS cap (override the module default)
         self.max_fps = int(max_fps) if max_fps else int(DEFAULT_MAX_FPS)
+        self.audio_output = audio_output
+        self.audio_buffer = audio_buffer
         self._scrcpy_log_handles = []
+
+        # Screens that never sent a picture, e.g. {"top"}
+        self.black_screens = set()
 
         logger.info(
             f"Initializing ScrcpyManager (scale={self.scale}, audio={enable_audio_top}, fps={max_fps})"
@@ -138,6 +168,13 @@ class ScrcpyManager:
         # Wireless connections are in format IP:PORT (e.g., 192.168.1.100:5555)
         return ':' in serial and re.match(r'\d+\.\d+\.\d+\.\d+:\d+', serial)
 
+    def use_device(self, serial):
+        """Set the active device and work out how it is connected"""
+        self.serial = serial
+        # Paired devices found automatically look like "adb-XXXX._adb-tls-connect._tcp"
+        wireless = self._is_wireless_serial(serial) or "._adb-tls-connect." in serial
+        self.connection_mode = 'wireless' if wireless else 'usb'
+
     def connect_wireless(self, ip_address, port=DEFAULT_WIRELESS_PORT):
         """
         Connect to a device wirelessly via ADB
@@ -155,6 +192,7 @@ class ScrcpyManager:
                 capture_output=ADB_CAPTURE_OUTPUT,
                 text=True,
                 timeout=ADB_CONNECT_TIMEOUT,
+                creationflags=CREATE_NO_WINDOW,
             )
 
             output = result.stdout.strip() if result.stdout else ""
@@ -232,6 +270,7 @@ class ScrcpyManager:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                creationflags=CREATE_NO_WINDOW,
             )
 
             # Send the pairing code
@@ -272,6 +311,7 @@ class ScrcpyManager:
                 capture_output=ADB_CAPTURE_OUTPUT,
                 text=True,
                 timeout=ADB_CONNECT_TIMEOUT,
+                creationflags=CREATE_NO_WINDOW,
             )
 
             if result.returncode == 0:
@@ -313,6 +353,7 @@ class ScrcpyManager:
                 capture_output=ADB_CAPTURE_OUTPUT,
                 text=True,
                 timeout=ADB_TCPIP_TIMEOUT,
+                creationflags=CREATE_NO_WINDOW,
             )
 
             if result.returncode == 0:
@@ -350,6 +391,7 @@ class ScrcpyManager:
                 capture_output=ADB_CAPTURE_OUTPUT,
                 text=True,
                 timeout=ADB_SERVER_TIMEOUT,
+                creationflags=CREATE_NO_WINDOW,
             )
 
             if result.returncode == 0:
@@ -409,6 +451,25 @@ class ScrcpyManager:
         ]
         return args
 
+    def _apply_audio_settings(self, args):
+        """Return the top screen args with the chosen audio output and buffer applied"""
+        if self.audio_output == AUDIO_DEVICE:
+            return [arg for arg in args if not arg.startswith("--audio")
+                    and arg != "--no-audio"] + ["--no-audio"]
+
+        args = list(args)
+
+        if self.audio_output == AUDIO_BOTH:
+            args = [arg for arg in args if arg not in ("--no-audio", "--audio-dup")
+                    and not arg.startswith("--audio-source")]
+            args.append("--audio-dup")
+
+        # A buffer set in the device profile wins over the control panel
+        if "--no-audio" not in args and not any(arg.startswith("--audio-buffer") for arg in args):
+            args.append(f"--audio-buffer={self.audio_buffer}")
+
+        return args
+
     def _window_titles(self):
         name = self.profile.name
         return f"{name} - Top Screen - DualCPY", f"{name} - Bottom Screen - DualCPY"
@@ -456,28 +517,21 @@ class ScrcpyManager:
             self.f_w1, self.f_h1, TOP_BITRATE_MINIMUM, TOP_BITRATE_SCALE,
             enable_audio=self.enable_audio_top,
         )
-        top_args = list(top_args) + ["--gamepad=uhid"]
-        self._start_window(
-            use_serial,
-            profile.top_display_id,
-            top_title,
-            self.f_w1,
-            self.f_h1,
-            extra_args=top_args,
-            max_fps_override=self.max_fps,
-        )
+        top_args = self._apply_audio_settings(top_args) + ["--gamepad=uhid"]
 
-        # Wait for first display to stabilize
-        logger.info("Waiting for top screen window to appear before starting bottom...")
-        deadline = time.time() + 15.0
-        while time.time() < deadline:
-            hwnd = ctypes.windll.user32.FindWindowW(None, top_title)
-            if hwnd:
-                logger.info(f"Top screen window confirmed (HWND: {hwnd}), starting bottom screen")
-                break
-            time.sleep(0.25)
-        else:
-            logger.warning("Top screen window not detected within 15s, starting bottom screen anyway")
+        def start_top():
+            return self._start_screen(
+                "top",
+                use_serial,
+                profile.top_display_id,
+                top_title,
+                self.f_w1,
+                self.f_h1,
+                extra_args=top_args,
+                max_fps_override=self.max_fps,
+            )
+
+        top_proc = start_top()
 
         logger.info(f"Waiting for server to stabilise...")
         time.sleep(profile.screen_launch_delay)
@@ -490,7 +544,8 @@ class ScrcpyManager:
             enable_audio=False,
         )
         bottom_args = list(bottom_args) + ["--gamepad=disabled"]
-        self._start_window(
+        self._start_screen(
+            "bottom",
             use_serial,
             profile.bottom_display_id,
             bottom_title,
@@ -499,8 +554,98 @@ class ScrcpyManager:
             extra_args=bottom_args,
         )
 
+        # A USB dropout while the bottom screen starts also closes the top one
+        if top_proc.poll() is not None:
+            logger.warning("The top screen closed during launch, starting it again")
+            self._kill_process(top_proc)
+            self._wait_for_device(use_serial)
+            start_top()
+
         logger.info("All scrcpy windows started successfully")
         logger.info("=" * LOG_MULT)
+
+    def _start_screen(self, role, serial, *args, extra_args, **kwargs):
+        """
+        Start a scrcpy window, check that it shows a picture and return its process.
+
+        If no frame arrives, scrcpy is started once more. Some devices send no
+        video with our low-latency encoder options, or while their screen is
+        asleep, so the options that can cause this are left out the second time.
+        If scrcpy closed instead, the connection dropped and they are kept.
+        """
+        self.black_screens.discard(role)
+        proc = self._start_window(serial, *args, extra_args=extra_args, **kwargs)
+
+        if self._wait_for_first_frame(proc, extra_args):
+            return proc
+
+        if proc.poll() is not None:
+            logger.warning(f"The {role} screen lost its connection, starting it again")
+            self._wait_for_device(serial)
+        else:
+            logger.warning(f"No picture from the {role} screen, retrying with basic video options")
+            extra_args = [arg for arg in extra_args if not arg.startswith(RISKY_VIDEO_ARGS)]
+
+        self._kill_process(proc)
+        proc = self._start_window(serial, *args, extra_args=extra_args, **kwargs)
+
+        if not self._wait_for_first_frame(proc, extra_args):
+            logger.error(f"The {role} screen is not sending a picture")
+            self.black_screens.add(role)
+
+        return proc
+
+    def _wait_for_device(self, serial):
+        """Wait for a device that dropped off USB to come back"""
+        try:
+            subprocess.run(
+                [self.adb_bin, "-s", serial, "wait-for-device"],
+                capture_output=ADB_CAPTURE_OUTPUT,
+                timeout=DEVICE_RETURN_TIMEOUT,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except Exception as e:
+            logger.warning(f"The device did not come back: {e}")
+
+    def _wait_for_first_frame(self, proc, args):
+        """Return False if scrcpy opened but did not draw a frame in time"""
+        if not self._scrcpy_log_handles or any(
+                arg.startswith(("--verbosity", "-V", "--no-video")) for arg in args):
+            return True  # There is no output to check
+
+        log_path = self._scrcpy_log_handles[-1].name
+
+        if not self._wait_for_log(proc, log_path, WINDOW_CREATED_LOG, WINDOW_TIMEOUT):
+            logger.warning("scrcpy did not open its window in time")
+            return False
+
+        return self._wait_for_log(proc, log_path, FIRST_FRAME_LOG, FIRST_FRAME_TIMEOUT)
+
+    @staticmethod
+    def _wait_for_log(proc, log_path, text, timeout):
+        """Wait until scrcpy writes the given text to its log file"""
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
+            with open(log_path, "r", encoding=LOGFILE_ENCODING, errors="replace") as f:
+                if text in f.read():
+                    return True
+            if proc.poll() is not None:
+                return False
+            time.sleep(LOG_POLL_INTERVAL)
+
+        return False
+
+    def _kill_process(self, proc):
+        """Force-close one scrcpy process together with the adb.exe it started"""
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            capture_output=ADB_CAPTURE_OUTPUT,
+            timeout=ADB_TASKKILL_TIMEOUT,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if proc in self.processes:
+            self.processes.remove(proc)
 
     def _start_window(
             self,
@@ -526,6 +671,7 @@ class ScrcpyManager:
             "--serial",       serial,
             "--display-id",   display_id,
             "--window-title", window_title,
+            "--window-x",     str(OFF_SCREEN_X),
             "--max-size",     f"{width}",
             "--max-fps",      str(max_fps_override if max_fps_override is not None else self.max_fps),
             *(extra_args or []),
@@ -536,6 +682,8 @@ class ScrcpyManager:
         # Retry logic
         last_exc = None
         for attempt in range(1, self.scrcpy_retry_count + 1):
+            if self.closing:
+                raise RuntimeError("DualCPY is closing")
             try:
                 logger.info(f"Starting {label} (attempt {attempt}/{self.scrcpy_retry_count})")
 
@@ -629,23 +777,21 @@ class ScrcpyManager:
         logger.error(f"All {self.scrcpy_retry_count} attempts to start scrcpy {label} window failed")
         raise last_exc
 
-    # Check if process is alive
-    def _check_process_alive(self):
+    def has_lost_connection(self):
         """
-        Check if any processes that were tracked have died
+        Check if a screen closed because of a problem, such as the device restarting.
+        A window closed by the user exits with code 0 and does not count.
+        """
+        return any(process.poll() not in (None, 0) for process in self.processes)
 
-        Returns the first process that is no longer alive or None if all are running
-        """
-        for processName, process in enumerate(self.processes):
-            try:
-                if process.poll() is not None:
-                    logger.warning(f"Process {processName} "
-                                   f"(PID: {process.pid}) is no longer alive (exit code: {process.poll()})")
-                    return process
-            except Exception as ProcessCheckError:
-                logger.error(f"Error checking process {processName} status: {ProcessCheckError}")
-                return process
-        return None
+    def close_windows(self):
+        """Close both scrcpy windows, so that they can be started again"""
+        for process in list(self.processes):
+            self._kill_process(process)
+
+        for handle in self._scrcpy_log_handles:
+            handle.close()
+        self._scrcpy_log_handles = []
 
     # Stop Process
     def stop(self):
@@ -704,6 +850,7 @@ class ScrcpyManager:
                             ["taskkill", "/F", "/T", "/PID", str(process.pid)],
                             capture_output=ADB_CAPTURE_OUTPUT,
                             timeout=ADB_TASKKILL_TIMEOUT,
+                            creationflags=CREATE_NO_WINDOW,
                         )
                         logger.debug(f"Process {processName} killed with taskkill")
                     except Exception as TaskKillError:
@@ -743,6 +890,7 @@ class ScrcpyManager:
                     ],
                     capture_output=ADB_CAPTURE_OUTPUT,
                     timeout=SCRCPY_TERMINATE_TIMEOUT,
+                    creationflags=CREATE_NO_WINDOW,
                 )
                 if result.returncode == 0:
                     logger.debug("scrcpy-server killed successfully")
@@ -768,6 +916,7 @@ class ScrcpyManager:
                     ],
                     capture_output=ADB_CAPTURE_OUTPUT,
                     timeout=SCRCPY_TERMINATE_TIMEOUT,
+                    creationflags=CREATE_NO_WINDOW,
                 )
                 if result.returncode == 0:
                     logger.debug("app_process killed successfully")
@@ -785,6 +934,7 @@ class ScrcpyManager:
                     [self.adb_bin, "-s", self.serial, "forward", "--remove-all"],
                     capture_output=ADB_CAPTURE_OUTPUT,
                     timeout=SCRCPY_TERMINATE_TIMEOUT,
+                    creationflags=CREATE_NO_WINDOW,
                 )
                 logger.debug("Port forwards removed")
             except Exception as PortForwardsKillError:
@@ -797,6 +947,7 @@ class ScrcpyManager:
                     [self.adb_bin, "-s", self.serial, "reverse", "--remove-all"],
                     capture_output=ADB_CAPTURE_OUTPUT,
                     timeout=SCRCPY_TERMINATE_TIMEOUT,
+                    creationflags=CREATE_NO_WINDOW,
                 )
                 logger.debug("Reverse forwards removed")
             except Exception as ReverseForwardsKillError:

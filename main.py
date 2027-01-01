@@ -27,14 +27,12 @@ import sys
 import time
 import ctypes
 import logging
-import tkinter as tk
 from ctypes import wintypes
-from tkinter import messagebox
 from src.launcher import Launcher
 
 REQUIRED_FOLDERS = ["bin", "config", "logs"] # List of required folders that must exist in order to function
 WIN11_LOWEST_BUILD = 22000 # Lowest build number of Windows 11
-LOG_MULT = 60 # Amount of = to put in the logs as seperators
+MIN_WINDOWS_BUILD = 17763 # Windows 10 1809, the oldest supported version
 MB_ICONERROR = 0x10 # Windows error messagebox flag
 
 def setup_logging():
@@ -56,57 +54,24 @@ def setup_logging():
     )
 
 
-def check_windows_version():
+def log_windows_version():
     """
-    Check if running on Windows 10 and show a warning.
-    Windows 11 has build number 22000 or higher.
-    Shows a warning message if running on Windows 10 but allows launch.
+    Log which Windows version DualCPY is running on.
+    Windows 10 and 11 are both supported, so nothing is shown to the user.
     """
     logger = logging.getLogger(__name__)
 
     try:
-        version = sys.getwindowsversion()
-        build = version.build
+        build = sys.getwindowsversion().build
+    except Exception as e:
+        logger.warning(f"Could not read the Windows version: {e}")
+        return
 
-        # Windows 11 is build 22000+, Windows 10 is builds 10240-19045
-        if build < WIN11_LOWEST_BUILD:
-            logger.warning(f"Windows 10 detected (Build {build}) - showing warning message")
-            # Show warning
-            try:
-                root = tk.Tk()
-                root.withdraw()
-                messagebox.showwarning(
-                    "Windows 10 Detected - Known Issues",
-                    f"WARNING: You are running Windows 10 (Build {build})\n\n"
-                    f"DualCPY has been reported to have stability issues on Windows 10.\n"
-                    f"Restarting DualCPY can sometimes fix small issues.\n"
-                    f"For the best experience, please use Windows 11.\n\n"
-                    f"Continue anyway?",
-                )
-                root.destroy()
-            except Exception as tkErr:
-                # Fallback to console message if the messagebox doesn't work
-                logger.error(f"GUI warning message failed: {tkErr}")
-                print("=" * LOG_MULT)
-                print("WARNING: Windows 10 Detected - Unstable Build with Known Issues")
-                print("=" * LOG_MULT)
-                print(f"You are running Windows 10 (Build {build})")
-                print("")
-                print("DualCPY has known stability issues on Windows 10.")
-                print("")
-                print("Restarting DualCPY can sometimes fix small issues")
-                print("")
-                print("For the best experience, please use Windows 11.")
-                print("=" * LOG_MULT)
-                print(f"(GUI warning failed: {tkErr})")
-                input("\nPress Enter to continue anyway...")
-        else:
-            logger.info(f"Windows 11 detected (Build {build})")
-            print(f"Windows 11 detected (Build {build})")
-
-    except Exception as WinDetectionError:
-        logger.error(f"Could not verify Windows version: {WinDetectionError}")
-        print(f"Warning: Could not verify Windows version: {WinDetectionError}")
+    if build < MIN_WINDOWS_BUILD:
+        logger.warning(f"Windows build {build} is older than Windows 10 1809 and is not supported")
+    else:
+        name = "Windows 11" if build >= WIN11_LOWEST_BUILD else "Windows 10"
+        logger.info(f"{name} detected (Build {build})")
 
 
 def show_fatal_error(title: str, message: str):
@@ -171,7 +136,7 @@ def check_runtime_structure():
 def main():
     """
     DualCPY's main entry point
-    Sets up logging, checks windows version, runs folder checks, sets DPI awareness,
+    Sets up logging, logs the windows version, runs folder checks, sets DPI awareness,
     creates the launcher instance and starts the UI.
     """
     print(f"Starting {__app_name__} v{__version__}")
@@ -192,10 +157,7 @@ def main():
     setup_logging()
     logger = logging.getLogger(__name__)
     logger.info(f"Starting {__app_name__} v{__version__}")
-    logger.info(f"System: Windows Build {sys.getwindowsversion().build}")
-
-    # Check Windows version and show warning if Windows 10
-    check_windows_version()
+    log_windows_version()
 
     # Run the folder check
     check_runtime_structure()

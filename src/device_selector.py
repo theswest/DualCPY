@@ -18,6 +18,7 @@
 # src/device_selector.py
 
 import logging
+from tkinter import messagebox
 from dataclasses import replace
 
 from src.device_profile import BUILTIN_PROFILES
@@ -54,6 +55,12 @@ def show_device_selector(
     display_list = get_display_list(adb_bin, serial)
     if not display_list or len(display_list) < 2:
         logger.error(f"Device {serial} does not have at least 2 active displays.")
+        messagebox.showwarning(
+            "Second Screen Not Found",
+            f"{device_model} only has one active screen.\n\n"
+            "DualCPY needs a device with two screens. If yours has two, "
+            "make sure both are turned on and try again.",
+        )
         return None
 
     logger.info(f"Displays found: {display_list}")
