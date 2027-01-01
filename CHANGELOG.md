@@ -10,6 +10,7 @@
 ### Changed
 - Removed the Windows 10 warning that appeared on every launch
 - X and Y positions can be typed past the ends of the sliders, and the sliders now go up to 2000
+- The docked window shrinks to fit the monitor it is on, including after moving it to another one
 - The docked window resizes to fit the layout, so screens moved far out are no longer cut off
 - When no device can be used, DualCPY explains why and offers to look again
 - With several devices connected, the first one with two screens is used

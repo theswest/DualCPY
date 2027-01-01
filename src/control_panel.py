@@ -956,20 +956,14 @@ class CTkUI:
                 logger.warning("Cannot force sync - window handles not available")
                 return
 
-            self.l.fit_container_to_layout()
+            self.l.fit_container_to_monitor()
             self.l.dock._last_sync = 0
 
             user32 = windll.user32
             user32.ShowWindow(self.l.dock.hwnd_top,    SW_SHOW)
             user32.ShowWindow(self.l.dock.hwnd_bottom, SW_SHOW)
 
-            self.l.dock.sync(
-                self.l.tx, self.l.ty,
-                self.l.bx, self.l.by,
-                self.l.scrcpy.f_w1, self.l.scrcpy.f_h1,
-                self.l.scrcpy.f_w2, self.l.scrcpy.f_h2,
-                is_docked=True,
-            )
+            self.l.dock.sync(*self.l.get_view_layout(), is_docked=True)
 
             flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE
             user32.SetWindowPos(self.l.dock.hwnd_top,    0, 0, 0, 0, 0, flags)
@@ -1116,13 +1110,7 @@ class CTkUI:
 
             # Sync scrcpy window positions
             if self.l.dock.hwnd_top or self.l.dock.hwnd_bottom:
-                self.l.dock.sync(
-                    self.l.tx, self.l.ty,
-                    self.l.bx, self.l.by,
-                    self.l.scrcpy.f_w1, self.l.scrcpy.f_h1,
-                    self.l.scrcpy.f_w2, self.l.scrcpy.f_h2,
-                    is_docked=self.l.docked,
-                )
+                self.l.dock.sync(*self.l.get_view_layout(), is_docked=self.l.docked)
 
             # Keep dock button label in sync with actual state
             expected = "Undock" if self.l.docked else "Dock"

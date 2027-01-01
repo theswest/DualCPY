@@ -61,6 +61,20 @@ WS_CLIPCHILDREN = 0x02000000
 WS_CLIPSIBLINGS = 0x04000000
 WS_EX_CONTROLPARENT = 0x00010000
 
+# Style of the container window
+CONTAINER_STYLE = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
+
+# Sent when the user finishes dragging a window / the screen resolution changes
+WM_EXITSIZEMOVE = 0x0232
+WM_DISPLAYCHANGE = 0x007E
+
+MONITOR_DEFAULTTONEAREST = 2
+
+# SetWindowPos flags
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+
 WM_MOUSEACTIVATE = 0x0021
 MA_ACTIVATE = 1
 
@@ -111,6 +125,16 @@ NO_DEVICE_MESSAGE = (
     "No USB device detected.\n"
     "Check that USB debugging is on and that the cable can carry data, not just charge."
 )
+
+
+class MONITORINFO(ctypes.Structure):
+    """Win32 struct filled in by GetMonitorInfoW"""
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
 
 
 class Launcher:
@@ -178,6 +202,7 @@ class Launcher:
         self.docked = True
         self.hwnd_container = None
         self._container_size = None
+        self.fit_scale = 1.0  # Below 1 when the layout is shrunk to fit the monitor
         self._wndproc = None
         self.dock_lock = threading.Lock()
 
@@ -317,10 +342,21 @@ class Launcher:
             self.LRESULT, wintypes.HWND, wintypes.UINT, self.WPARAM, self.LPARAM
         )
 
+        def focus_screen_at(x, y):
+            tx, ty, bx, by, w1, h1, w2, h2 = self.get_view_layout()
+            if tx <= x <= tx + w1 and ty <= y <= ty + h1:
+                self.dock.force_focus(self.dock.hwnd_top)
+            elif bx <= x <= bx + w2 and by <= y <= by + h2:
+                self.dock.force_focus(self.dock.hwnd_bottom)
+
         def py_wndproc(hwnd, msg, wp, lp):
             if msg in (WM_CLOSE, WM_DESTROY):
                 self.stop()
                 return 0
+
+            # Fit again after moving to another monitor or a resolution change
+            if msg in (WM_EXITSIZEMOVE, WM_DISPLAYCHANGE):
+                self.fit_container_to_monitor()
 
             # Handle activation when the mouse enters/clicks the container
             if msg == WM_MOUSEACTIVATE:
@@ -330,12 +366,7 @@ class Launcher:
                 self.user32.ScreenToClient(hwnd, ctypes.byref(pt))
 
                 # Check if mouse is over top or bottom screen and force focus
-                if (self.tx <= pt.x <= self.tx + self.scrcpy.f_w1 and
-                        self.ty <= pt.y <= self.ty + self.scrcpy.f_h1):
-                    self.dock.force_focus(self.dock.hwnd_top)
-                elif (self.bx <= pt.x <= self.bx + self.scrcpy.f_w2 and
-                      self.by <= pt.y <= self.by + self.scrcpy.f_h2):
-                    self.dock.force_focus(self.dock.hwnd_bottom)
+                focus_screen_at(pt.x, pt.y)
                 return MA_ACTIVATE
 
             # This is the ONLY place focus should be handled
@@ -344,13 +375,7 @@ class Launcher:
                     mx = lp & 0xFFFF
                     my = (lp >> 16) & 0xFFFF
 
-                    if (self.tx <= mx <= self.tx + self.scrcpy.f_w1 and
-                            self.ty <= my <= self.ty + self.scrcpy.f_h1):
-                        self.dock.force_focus(self.dock.hwnd_top)
-
-                    elif (self.bx <= mx <= self.bx + self.scrcpy.f_w2 and
-                          self.by <= my <= self.by + self.scrcpy.f_h2):
-                        self.dock.force_focus(self.dock.hwnd_bottom)
+                    focus_screen_at(mx, my)
 
             return self.user32.DefWindowProcW(hwnd, msg, wp, lp)
 
@@ -384,6 +409,10 @@ class Launcher:
         self.user32.FillRect.restype = ctypes.c_int
         self.user32.UpdateWindow.argtypes = [wintypes.HWND]
         self.user32.UpdateWindow.restype = wintypes.BOOL
+
+        self.user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        self.user32.MonitorFromWindow.restype = wintypes.HMONITOR
+        self.user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
 
     def cycle_max_fps(self):
         """
@@ -570,16 +599,6 @@ class Launcher:
 
             self.user32.RegisterClassExW(ctypes.byref(wc))
 
-            # Calculate container size to fit both windows
-            client_w, client_h = self._container_size = self._get_container_size()
-
-            # Adjustments for window decorations
-            rect = wintypes.RECT(0, 0, int(client_w), int(client_h))
-            style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
-            self.user32.AdjustWindowRectEx(
-                ctypes.byref(rect), style, False, WS_EX_CONTROLPARENT
-            )
-
             # Build window title with device name if available
             device_label = getattr(self, "device_model", None) or "Unknown Device"
             window_title = f"DualCPY | {device_label}"
@@ -589,11 +608,11 @@ class Launcher:
                 WS_EX_CONTROLPARENT,
                 "DualCPYBridge",
                 window_title,
-                style,
+                CONTAINER_STYLE,
                 DEFAULT_CONTAINER_X,
                 DEFAULT_CONTAINER_Y,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
+                MIN_CONTAINER_SIZE,
+                MIN_CONTAINER_SIZE,
                 None,
                 0,
                 ctypes.c_void_p(hinst),
@@ -603,6 +622,7 @@ class Launcher:
             if hwnd:
                 self.hwnd_container = hwnd
                 self.dock.hwnd_container = hwnd
+                self.fit_container_to_monitor()
 
                 # Windows 10 only draws the dark titlebar if it is set before showing
                 enable_dark_titlebar(hwnd)
@@ -673,6 +693,7 @@ class Launcher:
             else:
                 # Dock windows in a container
                 logger.info("Docking windows")
+                self.fit_container_to_monitor()  # The layout may have changed while undocked
                 self.user32.ShowWindow(self.hwnd_container, SW_SHOW)
 
                 top_title, bottom_title = self._window_titles
@@ -1009,42 +1030,66 @@ class Launcher:
         height = max(self.ty + self.scrcpy.f_h1, self.by + self.scrcpy.f_h2)
         return max(width, MIN_CONTAINER_SIZE), max(height, MIN_CONTAINER_SIZE)
 
-    def fit_container_to_layout(self):
-        """Resize the container if the layout now needs a different size"""
-        if self.hwnd_container and self._get_container_size() != self._container_size:
-            self._resize_container_window()
+    def get_view_layout(self):
+        """
+        Return the layout as it is drawn: (tx, ty, bx, by, w1, h1, w2, h2).
+        This is the layout from the control panel, scaled to fit the monitor.
+        """
+        layout = (
+            self.tx, self.ty, self.bx, self.by,
+            self.scrcpy.f_w1, self.scrcpy.f_h1, self.scrcpy.f_w2, self.scrcpy.f_h2,
+        )
+        return tuple(int(value * self.fit_scale) for value in layout)
 
-    def _resize_container_window(self):
+    def _get_work_area(self):
+        """Return the usable area (without the taskbar) of the monitor the container is on"""
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(info)
+        monitor = self.user32.MonitorFromWindow(self.hwnd_container, MONITOR_DEFAULTTONEAREST)
+        self.user32.GetMonitorInfoW(monitor, ctypes.byref(info))
+        return info.rcWork
+
+    def fit_container_to_monitor(self):
         """
-        Resize the existing container window to fit the current scrcpy dimensions.
+        Size the container for the current layout. If that is too big for the
+        monitor it is on, everything is scaled down until it fits.
         """
-        if not self.hwnd_container:
-            logger.warning("_resize_container_window: no container hwnd yet")
+        hwnd = self.hwnd_container
+        if not hwnd or self.user32.IsIconic(hwnd) or self.user32.IsZoomed(hwnd):
             return
 
-        client_w, client_h = self._container_size = self._get_container_size()
-
-        style = WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
-        rect  = wintypes.RECT(0, 0, int(client_w), int(client_h))
+        # Space taken by the title bar and borders
+        frame = wintypes.RECT(0, 0, 0, 0)
         self.user32.AdjustWindowRectEx(
-            ctypes.byref(rect), style, False, WS_EX_CONTROLPARENT
+            ctypes.byref(frame), CONTAINER_STYLE, False, WS_EX_CONTROLPARENT
+        )
+        frame_w = frame.right - frame.left
+        frame_h = frame.bottom - frame.top
+
+        area = self._get_work_area()
+        width, height = self._get_container_size()
+        self.fit_scale = min(
+            1.0,
+            (area.right - area.left - frame_w) / width,
+            (area.bottom - area.top - frame_h) / height,
         )
 
-        new_w = rect.right - rect.left
-        new_h = rect.bottom - rect.top
+        new_size = (int(width * self.fit_scale) + frame_w, int(height * self.fit_scale) + frame_h)
+        if new_size == self._container_size:
+            return
+        self._container_size = new_size
+        new_w, new_h = new_size
 
-        SWP_NOMOVE = 0x0002
-        SWP_NOZORDER = 0x0004
-        SWP_NOACTIVATE = 0x0010
-        SWP_FRAMECHANGED = 0x0020
+        # Keep the whole window on the monitor
+        rect = wintypes.RECT()
+        self.user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        x = max(area.left, min(rect.left, area.right - new_w))
+        y = max(area.top, min(rect.top, area.bottom - new_h))
 
         self.user32.SetWindowPos(
-            self.hwnd_container, 0,
-            0, 0, new_w, new_h,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            hwnd, 0, x, y, new_w, new_h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
         )
-
-        logger.info(f"Container resized to {new_w}x{new_h} (client {int(client_w)}x{int(client_h)})")
+        logger.info(f"Container resized to {new_w}x{new_h} (fit scale {self.fit_scale:.2f})")
 
     def switch_profile(self, profile):
         """
@@ -1110,7 +1155,7 @@ class Launcher:
             return
 
         self.save_layout()
-        self._resize_container_window()
+        self.fit_container_to_monitor()
 
         # Sync UI
         if hasattr(self, "ui") and self.ui:

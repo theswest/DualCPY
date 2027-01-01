@@ -109,7 +109,7 @@ This bundled software is unmodified and used as-is for the convenience of end us
 
 ### Main Controls
 The DualCPY control panel appears on the right-hand side of your screen with the following controls:
-- Global Scale: adjust the scale of the scrcpy outputs (requires restart)
+- Global Scale: adjust the scale of the scrcpy outputs (requires restart). If the docked window is too big for the monitor it is on, it is shrunk to fit.
 - FPS: select the target framerate
 - Audio: play audio on the PC, on the device, or on both (both needs Android 13 or newer)
 - Audio Buffer: lower it for less audio delay, raise it if the audio crackles
