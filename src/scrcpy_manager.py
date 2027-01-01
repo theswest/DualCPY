@@ -112,6 +112,7 @@ class ScrcpyManager:
         self.scale = scale if scale is not None else profile.default_ui_scale
         self.profile = profile
         self.processes = []
+        self.closing = False  # Set when DualCPY exits, so that no new windows open
         self.serial = None
         self.enable_audio_top = enable_audio_top
         self.connection_mode = None
@@ -677,6 +678,8 @@ class ScrcpyManager:
         # Retry logic
         last_exc = None
         for attempt in range(1, self.scrcpy_retry_count + 1):
+            if self.closing:
+                raise RuntimeError("DualCPY is closing")
             try:
                 logger.info(f"Starting {label} (attempt {attempt}/{self.scrcpy_retry_count})")
 
@@ -770,23 +773,21 @@ class ScrcpyManager:
         logger.error(f"All {self.scrcpy_retry_count} attempts to start scrcpy {label} window failed")
         raise last_exc
 
-    # Check if process is alive
-    def _check_process_alive(self):
+    def has_lost_connection(self):
         """
-        Check if any processes that were tracked have died
+        Check if a screen closed because of a problem, such as the device restarting.
+        A window closed by the user exits with code 0 and does not count.
+        """
+        return any(process.poll() not in (None, 0) for process in self.processes)
 
-        Returns the first process that is no longer alive or None if all are running
-        """
-        for processName, process in enumerate(self.processes):
-            try:
-                if process.poll() is not None:
-                    logger.warning(f"Process {processName} "
-                                   f"(PID: {process.pid}) is no longer alive (exit code: {process.poll()})")
-                    return process
-            except Exception as ProcessCheckError:
-                logger.error(f"Error checking process {processName} status: {ProcessCheckError}")
-                return process
-        return None
+    def close_windows(self):
+        """Close both scrcpy windows, so that they can be started again"""
+        for process in list(self.processes):
+            self._kill_process(process)
+
+        for handle in self._scrcpy_log_handles:
+            handle.close()
+        self._scrcpy_log_handles = []
 
     # Stop Process
     def stop(self):

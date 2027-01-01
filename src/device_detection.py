@@ -275,6 +275,26 @@ def stop_bundled_adb(adb_bin):
             win32api.CloseHandle(handle)
 
 
+def is_device_ready(adb_bin, serial):
+    """Check that a device is connected and has finished starting up"""
+    if get_device_states(adb_bin).get(serial) != "device":
+        return False
+
+    try:
+        result = subprocess.run(
+            [adb_bin, "-s", serial, "shell", "getprop", "sys.boot_completed"],
+            capture_output=True,
+            text=True,
+            timeout=ADB_INFO_TIMEOUT,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except Exception as e:
+        logger.debug(f"Could not check if {serial} has started up: {e}")
+        return False
+
+    return result.stdout.strip() == "1"
+
+
 def get_device_info(adb_bin, serial):
     """
     Get device properties with adb shell and getprop

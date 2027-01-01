@@ -44,7 +44,7 @@ from src.device_profile_editor import DeviceProfileEditorDialog
 from src.win32_dock import Win32Dock, dock_window, apply_undocked_style
 from src.device_detection import (
     SINGLE_SCREEN, find_dual_screen_device, resolve_adb,
-    get_device_info, get_display_list, reconnect_wireless_device, stop_bundled_adb,
+    get_device_info, get_display_list, is_device_ready, reconnect_wireless_device, stop_bundled_adb,
 )
 from src.ui_constants import resource_path
 
@@ -102,6 +102,12 @@ MIN_CONTAINER_SIZE = 200
 # Timing constants
 SCRCPY_POLL_INTERVAL = 0.1
 DOCKING_MONITOR_TIME_DELAY = 0.5
+CONNECTION_CHECK_INTERVAL = 1.0
+
+# Stop reconnecting after this many connections in a row that ended within
+# STABLE_CONNECTION_TIME seconds
+MAX_QUICK_FAILURES = 5
+STABLE_CONNECTION_TIME = 15
 
 # Math constants
 HALF = 0.5
@@ -642,6 +648,115 @@ class Launcher:
     def _window_titles(self):
         return self.scrcpy._window_titles()
 
+    @staticmethod
+    def _use_live_displays(profile, display_list):
+        """Return the profile with the display IDs and sizes the device reports now"""
+        top, bottom = display_list[:2]
+        if profile.flipped_screens:
+            top, bottom = bottom, top
+
+        return dc_replace(
+            profile,
+            top_display_id=str(top["id"]),
+            bottom_display_id=str(bottom["id"]),
+            top_screen_width=int(top["width"]),
+            top_screen_height=int(top["height"]),
+            bottom_screen_width=int(bottom["width"]),
+            bottom_screen_height=int(bottom["height"]),
+        )
+
+    def _connection_monitor(self):
+        """
+        Background thread that brings both screens back after the connection
+        was lost, for example because the device restarted.
+        """
+        quick_failures = 0
+        reconnected = True
+        connected_since = time.monotonic()
+
+        while self.running:
+            time.sleep(CONNECTION_CHECK_INTERVAL)
+            if reconnected and not self.scrcpy.has_lost_connection():
+                continue
+
+            # Give up if the screens keep closing right after they opened
+            if time.monotonic() - connected_since < STABLE_CONNECTION_TIME:
+                quick_failures += 1
+            else:
+                quick_failures = 0
+
+            if quick_failures >= MAX_QUICK_FAILURES:
+                logger.error("The screens keep closing, no longer reconnecting")
+                self._show_status("Could not reconnect - click Restart to try again", "error")
+                return
+
+            reconnected = self._reconnect()
+            connected_since = time.monotonic()
+
+    def _reconnect(self):
+        """
+        Wait for the device to come back, then start both screens again.
+        Returns False if they could not be started.
+        """
+        logger.warning("Connection to the device was lost, waiting for it to come back")
+        self._show_status("Device disconnected - waiting for it to come back", "warning")
+
+        self.scrcpy.close_windows()
+        with self.dock_lock:
+            self.dock.hwnd_top = None
+            self.dock.hwnd_bottom = None
+
+        display_list = self._wait_for_displays()
+        if not self.running:
+            return True
+
+        logger.info("The device is back, starting both screens again")
+        self._show_status("Device found - reconnecting", "info")
+        self.scrcpy.profile = self._use_live_displays(self.scrcpy.profile, display_list)
+
+        try:
+            self.scrcpy.start_scrcpy()
+            self._show_status("Reconnected", "success", duration=3)
+            self._warn_about_black_screens()
+        except Exception as e:
+            logger.error(f"Could not start the screens again: {e}")
+            return False
+
+        return True
+
+    def _wait_for_displays(self):
+        """Wait until the device has started up and return its displays"""
+        adb_bin = self.scrcpy.adb_bin
+
+        while self.running:
+            serial = self.scrcpy.serial  # Changes if the user connects wirelessly
+            if is_device_ready(adb_bin, serial):
+                display_list = get_display_list(adb_bin, serial)
+                if len(display_list) >= 2:
+                    return display_list
+            elif self.scrcpy.connection_mode == "wireless":
+                reconnect_wireless_device(adb_bin, serial)
+
+            time.sleep(CONNECTION_CHECK_INTERVAL)
+
+        return []
+
+    def _show_status(self, message, status_type, duration=3600):
+        """Show a status in the control panel from a background thread"""
+        try:
+            self.ui.window.after(0, lambda: self.ui.show_status(message, status_type, duration))
+        except Exception as e:
+            logger.warning(f"Could not show status '{message}': {e}")
+
+    def _warn_about_black_screens(self):
+        """Tell the user if a screen opened but is not sending a picture"""
+        if self.scrcpy.black_screens:
+            screens = " and ".join(self.scrcpy.black_screens)
+            self._show_status(
+                f"No picture from the {screens} screen - wake the device, then click Restart",
+                "warning", duration=15,
+            )
+
     def _docking_monitor(self):
         """
         Background thread to continuously montor and dock windows.
@@ -649,24 +764,25 @@ class Launcher:
         """
         while self.running:
             with self.dock_lock:
-                if self.hwnd_container and self.docked:
-                    # Find scrcpy windows by their titles
+                if self.hwnd_container:
                     top_title, bottom_title = self._window_titles
-                    topScr = self.user32.FindWindowW(None, top_title)
-                    bottomScr = self.user32.FindWindowW(None, bottom_title)
-
-                    # Dock top screen if found and not already docked
-                    if topScr and self.user32.GetParent(topScr) != self.hwnd_container:
-                        dock_window(topScr, self.hwnd_container)
-                        self.dock.hwnd_top = topScr
-                        self.dock.invalidate_geom_cache()
-
-                    # Dock bottom screen if found and not already docked
-                    if bottomScr and self.user32.GetParent(bottomScr) != self.hwnd_container:
-                        dock_window(bottomScr, self.hwnd_container)
-                        self.dock.hwnd_bottom = bottomScr
-                        self.dock.invalidate_geom_cache()
+                    self.dock.hwnd_top = self._pick_up_window(top_title, self.dock.hwnd_top)
+                    self.dock.hwnd_bottom = self._pick_up_window(bottom_title, self.dock.hwnd_bottom)
             time.sleep(DOCKING_MONITOR_TIME_DELAY)
+
+    def _pick_up_window(self, title, current_hwnd):
+        """
+        Look for a new scrcpy window with this title and dock it if needed.
+        Returns the window to use. Docked windows are not found by title.
+        """
+        hwnd = self.user32.FindWindowW(None, title)
+        if not hwnd or (hwnd == current_hwnd and not self.docked):
+            return current_hwnd
+
+        if self.docked:
+            dock_window(hwnd, self.hwnd_container)
+        self.dock.invalidate_geom_cache()
+        return hwnd
 
     def toggle_dock(self):
         """
@@ -883,20 +999,8 @@ class Launcher:
             # Apply live display specs (same logic as device_selector)
             display_list = get_display_list(adb_bin, serial)
 
-            if display_list and len(display_list) >= 2:
-                flipped = chosen_profile.flipped_screens
-                top_display    = display_list[1] if flipped else display_list[0]
-                bottom_display = display_list[0] if flipped else display_list[1]
-
-                chosen_profile = dc_replace(
-                    chosen_profile,
-                    top_display_id=str(top_display["id"]),
-                    bottom_display_id=str(bottom_display["id"]),
-                    top_screen_width=int(top_display["width"]),
-                    top_screen_height=int(top_display["height"]),
-                    bottom_screen_width=int(bottom_display["width"]),
-                    bottom_screen_height=int(bottom_display["height"]),
-                )
+            if len(display_list) >= 2:
+                chosen_profile = self._use_live_displays(chosen_profile, display_list)
 
             logger.info(f"Using remembered profile: '{chosen_profile.name}'")
         else:
@@ -1015,12 +1119,8 @@ class Launcher:
         self.ui = CTkUI(self)
         self._tk_root = self.ui.window
 
-        if self.scrcpy.black_screens:
-            screens = " and ".join(self.scrcpy.black_screens)
-            self.ui.show_status(
-                f"No picture from the {screens} screen - wake the device, then click Restart",
-                "warning", duration=15,
-            )
+        self._warn_about_black_screens()
+        threading.Thread(target=self._connection_monitor, daemon=True).start()
 
         self.ui.run()
 
@@ -1184,6 +1284,8 @@ class Launcher:
         5) Closes the container window
         """
         self.running = False
+        if self.scrcpy:
+            self.scrcpy.closing = True
         self.save_layout()
         self._remember_wireless_device()
 

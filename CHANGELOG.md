@@ -6,6 +6,7 @@
 - Audio output setting: play audio on the PC, on the device, or on both (both needs Android 13+)
 - Audio buffer setting, to trade audio delay against crackling
 - DualCPY reconnects to the last wireless device on launch
+- Both screens come back by themselves after the device restarts or is unplugged and plugged back in
 
 ### Changed
 - Removed the Windows 10 warning that appeared on every launch
