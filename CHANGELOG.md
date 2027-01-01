@@ -17,6 +17,7 @@
 - With several devices connected, the first one with two screens is used
 
 ### Bugfixes
+- Screens no longer flash up outside the docked window or end up in the wrong place while starting
 - Fixed a crash on launch on PCs where dxcam is not supported
 - Fixed USB devices being missed when ADB needed a moment to get ready
 - A screen that closes because the USB connection dropped during launch is started again

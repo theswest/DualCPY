@@ -65,6 +65,9 @@ AUDIO_OUTPUTS = (AUDIO_PC, AUDIO_DEVICE, AUDIO_BOTH)
 AUDIO_BUFFERS = (25, 50, 100, 200)
 DEFAULT_AUDIO_BUFFER = 50  # Same as the scrcpy default
 
+# scrcpy windows open off-screen, so they are not seen before they are put in place
+OFF_SCREEN_X = -20000
+
 # Waiting for the first video frame
 WINDOW_TIMEOUT = 15.0
 FIRST_FRAME_TIMEOUT = 6.0
@@ -668,6 +671,7 @@ class ScrcpyManager:
             "--serial",       serial,
             "--display-id",   display_id,
             "--window-title", window_title,
+            "--window-x",     str(OFF_SCREEN_X),
             "--max-size",     f"{width}",
             "--max-fps",      str(max_fps_override if max_fps_override is not None else self.max_fps),
             *(extra_args or []),

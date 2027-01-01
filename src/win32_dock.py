@@ -101,7 +101,7 @@ class Win32Dock:
             return
         self._last_sync = now
 
-        if not (self.hwnd_top and self.hwnd_bottom):
+        if not (self.hwnd_top or self.hwnd_bottom):
             if not hasattr(self, "_sync_warning_logged"):
                 logger.debug("Sync skipped: window handles not available yet")
                 self._sync_warning_logged = True
@@ -113,7 +113,7 @@ class Win32Dock:
                 top_geom = (int(tx), int(ty), int(w1), int(h1))
                 bottom_geom = (int(bx), int(by), int(w2), int(h2))
 
-                if top_geom != self._last_top_geom:
+                if self.hwnd_top and top_geom != self._last_top_geom:
                     logger.debug(f"Syncing docked top: {top_geom}")
                     if not user32.SetWindowPos(self.hwnd_top, 0, *top_geom, flags):
                         logger.warning(
@@ -121,7 +121,7 @@ class Win32Dock:
                         )
                     self._last_top_geom = top_geom
 
-                if bottom_geom != self._last_bottom_geom:
+                if self.hwnd_bottom and bottom_geom != self._last_bottom_geom:
                     logger.debug(f"Syncing docked bottom: {bottom_geom}")
                     if not user32.SetWindowPos(self.hwnd_bottom, 0, *bottom_geom, flags):
                         logger.warning(
@@ -169,12 +169,12 @@ class Win32Dock:
                     bottom_geom = (x2_adj, y2_adj, w2_adj, h2_adj)
 
                     # Apply adjusted geometries
-                    if top_geom != self._last_top_geom:
+                    if self.hwnd_top and top_geom != self._last_top_geom:
                         logger.debug(f"Syncing undocked top: {top_geom}")
                         user32.SetWindowPos(self.hwnd_top, 0, *top_geom, flags)
                         self._last_top_geom = top_geom
 
-                    if bottom_geom != self._last_bottom_geom:
+                    if self.hwnd_bottom and bottom_geom != self._last_bottom_geom:
                         logger.debug(f"Syncing undocked bottom: {bottom_geom}")
                         user32.SetWindowPos(self.hwnd_bottom, 0, *bottom_geom, flags)
                         self._last_bottom_geom = bottom_geom

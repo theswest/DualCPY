@@ -1108,9 +1108,10 @@ class CTkUI:
             if not self.l.running:
                 return
 
-            # Sync scrcpy window positions
-            if self.l.dock.hwnd_top or self.l.dock.hwnd_bottom:
-                self.l.dock.sync(*self.l.get_view_layout(), is_docked=self.l.docked)
+            # Sync scrcpy window positions, but not while a window is being replaced
+            with self.l.dock_lock:
+                if self.l.dock.hwnd_top or self.l.dock.hwnd_bottom:
+                    self.l.dock.sync(*self.l.get_view_layout(), is_docked=self.l.docked)
 
             # Keep dock button label in sync with actual state
             expected = "Undock" if self.l.docked else "Dock"

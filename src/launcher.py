@@ -101,8 +101,9 @@ MIN_CONTAINER_SIZE = 200
 
 # Timing constants
 SCRCPY_POLL_INTERVAL = 0.1
-DOCKING_MONITOR_TIME_DELAY = 0.5
+DOCKING_MONITOR_TIME_DELAY = 0.1
 CONNECTION_CHECK_INTERVAL = 1.0
+READY_CHECKS_NEEDED = 4
 
 # Stop reconnecting after this many connections in a row that ended within
 # STABLE_CONNECTION_TIME seconds
@@ -725,17 +726,25 @@ class Launcher:
         return True
 
     def _wait_for_displays(self):
-        """Wait until the device has started up and return its displays"""
+        """
+        Wait until the device has started up and return its displays.
+        The connection often drops once more right after a restart, so the
+        device has to stay ready for a few checks in a row.
+        """
         adb_bin = self.scrcpy.adb_bin
+        ready_checks = 0
 
         while self.running:
             serial = self.scrcpy.serial  # Changes if the user connects wirelessly
             if is_device_ready(adb_bin, serial):
                 display_list = get_display_list(adb_bin, serial)
-                if len(display_list) >= 2:
+                ready_checks = ready_checks + 1 if len(display_list) >= 2 else 0
+                if ready_checks >= READY_CHECKS_NEEDED:
                     return display_list
-            elif self.scrcpy.connection_mode == "wireless":
-                reconnect_wireless_device(adb_bin, serial)
+            else:
+                ready_checks = 0
+                if self.scrcpy.connection_mode == "wireless":
+                    reconnect_wireless_device(adb_bin, serial)
 
             time.sleep(CONNECTION_CHECK_INTERVAL)
 
@@ -777,6 +786,11 @@ class Launcher:
         """
         hwnd = self.user32.FindWindowW(None, title)
         if not hwnd or (hwnd == current_hwnd and not self.docked):
+            return current_hwnd
+
+        # scrcpy moves and resizes its window just before showing it, which
+        # would undo our layout if the window was docked earlier than that
+        if not self.user32.IsWindowVisible(hwnd):
             return current_hwnd
 
         if self.docked:
